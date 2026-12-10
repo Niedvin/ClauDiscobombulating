@@ -1,7 +1,9 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Hook, Register, RenderElement, Timer, TurnStepChunk } from 'claude-code'
+import type { AskOptions, Elements, EngineInterface, Hook, Register, RenderElement, Timer, TurnStepChunk } from 'claude-code'
 
 import type { AgentLive, Context, Counted, Draft, Limit, Live, Pending, Prefs, Timer as Alarm, Tree } from '../types'
+import { ALERT_PS, ALERT_SH, JUDGE_PROMPT, guessKind, isLimit, isTrue, kindPrompt, parseKind, xml } from './alerts'
+import type { Kind, TurnKind } from './alerts'
 import { DANCE_MS, REVEAL_MS, danceCells } from './dance'
 import type { Head } from './dance'
 import { isShell, newWindow, relaunchArgv, relaunchScript, shq, splitWin } from './restart'
@@ -31,8 +33,6 @@ const RESUME_TERMINAL = '--resume'
 const RESUME_OTHER = 'continue'
 const WHEEL_GAP_MS = 150
 const CACHE_TTL_MS = 3600000
-// User chose 200k tokens as cheap re-cache threshold — 2026-10-16
-const CHEAP_MISS_TOKENS = 200000
 const CACHE_SHOW_BELOW = 55
 const ALERT_MIN = 10
 const AUTO_COMPACT_AT = 99
@@ -51,9 +51,18 @@ const TREE_FRAME_MS = 40
 const GROW_MS = 250
 const GROW_FRAME_MS = 40
 const TREE_MIN_ROWS = 3
-const ALERT_TITLE = 'ClauDiscobombulating'
-// no double quotes: argv reaches powershell.exe as one command line — 2026-10-06
-const ALERT_PS = `$ErrorActionPreference='Stop';Add-Type -AssemblyName PresentationCore;$p=New-Object System.Windows.Media.MediaPlayer;$p.Open([uri]$env:PB_SOUND);$p.Play();[void][Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime];[void][Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime];$x=New-Object Windows.Data.Xml.Dom.XmlDocument;$x.LoadXml('<toast><visual><binding template=''ToastGeneric''><text>'+$env:PB_TITLE+'</text><text>'+$env:PB_BODY+'</text></binding></visual><audio silent=''true''/></toast>');[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($x));Start-Sleep -Seconds 5`
+const ALERT_TITLE = 'ClauDiscobombulating Notification'
+const PREFS_PANE = 'ClauDiscobombulating-settings'
+const SMART_GAP_MS = 15 * 60000
+const TOKEN_STEPS = { smartFrom: 50000, missFrom: 25000 }
+const VOLUME_STEP = 10
+const RING_GAP_MS = 2000
+// the store key moves only when a release has something new to ask: each install is asked once — 2026-12-09
+const INTRO = '3.5'
+const INTRO_WAIT_MS = 3000
+const INTRO_CLAIM_MS = 600000
+// a refusal faster than a person can press Esc means the dialog was never drawn — 2026-12-09
+const INTRO_UNSEEN_MS = 1500
 
 // WT takes CSI 8 t written to the console, but not after SetConsoleWindowInfo already resized its buffer; classic consoles take the latter — 2026-10-14
 const WIDEN_CS = `using System;
@@ -114,7 +123,7 @@ const UK = {
   via: 'через',
   alertBody: 'Кеш: лишилось 10 хв',
   armed: (t: string) => `Повідомлення піде о ${t}`,
-  compactOnHaiku: 'Cache miss: compact на Haiku',
+  compactOnHaiku: 'Compact на Haiku high',
   compactFailed: 'Compact не вдався',
   autoCompact: (p: number) => `Ліміт 5г ${p}%: стоп і compact`,
   resumeFailed: 'Не вдалося відкрити /resume',
@@ -150,8 +159,30 @@ const UK = {
   boom: 'БАХ!',
   settings: 'Налаштування',
   setAutoCompact: 'Авто compact 99%',
+  setSmart: 'Smart autocompact',
+  setSmartFrom: 'Smart: від',
+  grpMiss: 'Cache miss',
+  setMissWarn: 'Попередження',
+  setMissFrom: 'Попереджати від',
+  grpAlerts: 'Сповіщення',
+  setDone: 'Готово',
+  setQuestion: 'Питання',
+  setError: 'Помилка',
+  setLimit: 'Ліміт',
+  setCacheVol: 'Cache miss',
+  setAllVol: 'Гучність усіх',
+  grpUpdate: 'Оновлення',
   setUpdateNotify: 'Сповіщення про версії',
   setSilentUpdate: 'Тихе оновлення',
+  smartCompact: 'Задача закінчена: smart compact',
+  ringDone: 'Готово',
+  ringQuestion: 'Є питання',
+  ringError: 'Помилка',
+  ringLimit: 'Ліміт закінчився',
+  introYes: 'Увімкнути',
+  introNo: 'Ні',
+  introSmart: 'Smart autocompact. Коли контекст сесії більший за 400k токенів, після фінальної відповіді Claude (не частіше ніж раз на 15 хв) Haiku перечитує всю сесію і вирішує, чи задача справді закінчена. Якщо так — сам робить compact. Якщо щось недороблено або деталі ще потрібні — нічого не чіпає. Вибір завжди можна змінити в налаштуваннях (⚙). Увімкнути Smart autocompact?',
+  introBell: 'Сповіщення зі звуком, коли Claude закінчив роботу, чекає твоєї відповіді, впав з помилкою або вперся в ліміт. Поки він чекає субагентів чи фонові задачі — тиша. Види сповіщень і гучність (зараз 40%) завжди можна змінити в налаштуваннях (⚙). Увімкнути сповіщення?',
   back: '← назад',
   on: 'увімк',
   off: 'вимк',
@@ -168,7 +199,7 @@ const EN: typeof UK = {
   via: 'in',
   alertBody: 'Cache: 10 min left',
   armed: t => `Message will be sent at ${t}`,
-  compactOnHaiku: 'Cache miss: compacting on Haiku',
+  compactOnHaiku: 'Compacting on Haiku high',
   compactFailed: 'Compact failed',
   autoCompact: p => `5h limit ${p}%: stopping to compact`,
   resumeFailed: 'Could not open /resume',
@@ -204,8 +235,30 @@ const EN: typeof UK = {
   boom: 'BOOM!',
   settings: 'Settings',
   setAutoCompact: 'Auto compact 99%',
+  setSmart: 'Smart autocompact',
+  setSmartFrom: 'Smart from',
+  grpMiss: 'Cache miss',
+  setMissWarn: 'Warning',
+  setMissFrom: 'Warn from',
+  grpAlerts: 'Notifications',
+  setDone: 'Done',
+  setQuestion: 'Question',
+  setError: 'Error',
+  setLimit: 'Limit',
+  setCacheVol: 'Cache miss',
+  setAllVol: 'All volumes',
+  grpUpdate: 'Updates',
   setUpdateNotify: 'Version notifications',
   setSilentUpdate: 'Silent update',
+  smartCompact: 'Task finished: smart compact',
+  ringDone: 'Done',
+  ringQuestion: 'Question',
+  ringError: 'Error',
+  ringLimit: 'Limit reached',
+  introYes: 'Turn on',
+  introNo: 'No',
+  introSmart: 'Smart autocompact. Once the session context is over 400k tokens, after a final answer of Claude (at most once in 15 min) Haiku reads the whole session and decides whether the task is really finished. If yes, it compacts on its own. If something is unfinished or the details are still needed, it touches nothing. You can always change this in the settings (⚙). Turn on Smart autocompact?',
+  introBell: 'Notifications with sound when Claude has finished, waits for your answer, failed with an error or hit the limit. While it waits for subagents or background tasks it stays silent. The kinds and the volume (40% now) can always be changed in the settings (⚙). Turn on notifications?',
   back: '← back',
   on: 'on',
   off: 'off',
@@ -236,8 +289,27 @@ const full = atom({ plugin: 'ClauDiscobombulating', key: 'full' } as const, fals
 const minute = atom({ plugin: 'ClauDiscobombulating', key: 'minute' } as const, 0)
 const countMode = atom({ plugin: 'ClauDiscobombulating', key: 'countMode' } as const, false)
 const settings = atom({ plugin: 'ClauDiscobombulating', key: 'settings' } as const, false)
-const prefs = atom({ plugin: 'ClauDiscobombulating', key: 'prefs' } as const, { autoCompact: true, updateNotify: true, silentUpdate: false } as Prefs)
-const PREF_DEFAULTS: Prefs = { autoCompact: true, updateNotify: true, silentUpdate: false }
+const PREF_DEFAULTS: Prefs = {
+  autoCompact: true,
+  updateNotify: true,
+  silentUpdate: false,
+  smart: false,
+  smartFrom: 400000,
+  missWarn: true,
+  missFrom: 250000,
+  done: false,
+  doneVol: 40,
+  question: false,
+  questionVol: 40,
+  error: false,
+  errorVol: 40,
+  limit: false,
+  limitVol: 40,
+  cacheVol: 40,
+}
+const prefs = atom({ plugin: 'ClauDiscobombulating', key: 'prefs' } as const, PREF_DEFAULTS)
+const smartAt = atom({ plugin: 'ClauDiscobombulating', key: 'smartAt' } as const, 0)
+const intro = atom({ plugin: 'ClauDiscobombulating', key: 'intro' } as const, 0)
 // the store outlives the /resume and /clear atom reset: this cache is the truth the draws mirror — 2026-11-03
 let prefsCache: Prefs = { ...PREF_DEFAULTS }
 let silentFor = ''
@@ -808,6 +880,7 @@ function cells(s: string) {
   return n
 }
 const fit = (s: string, w: number) => s + ' '.repeat(Math.max(0, w - cells(s)))
+const centred = (s: string, w: number) => fit(' '.repeat(Math.max(0, Math.floor((w - cells(s)) / 2))) + s, w)
 const two = (n: number) => String(n).padStart(2, '0')
 
 // 3×5 pixel digits shifted down half a row: 0.5…3.0, centred on the send pill — 2026-10-31
@@ -832,8 +905,14 @@ function hsl(h: number, s: number, l: number) {
 }
 const glow = (n: number) => Array.from({ length: n }, (_, k) => hsl((280 + (k * 120) / Math.max(1, n - 1)) % 360, 0.75, 0.65))
 
-const cacheText = (min: number, tokens = 0) => (min <= 0 ? `⚠ Cache Miss${tokens > 0 ? ` ${kTok(tokens)}` : ''}` : `${tr.cache} ${min}${tr.min}`)
-const cacheColor = (min: number) => (min <= 5 ? '#ef5b5b' : min <= 15 ? '#f0b429' : '#3fbf8f')
+// a miss under the person's own threshold is a fact, not a warning: grey, no sign — 2026-12-09
+const warnsMiss = (tokens: number) => prefsCache.missWarn && tokens >= prefsCache.missFrom
+function cacheLook(min: number, tokens: number) {
+  const isLoud = warnsMiss(tokens)
+  const text = min > 0 ? `${tr.cache} ${min}${tr.min}` : `${isLoud ? '⚠ ' : ''}Cache Miss${tokens > 0 ? ` ${kTok(tokens)}` : ''}`
+  const color = min > 15 ? '#3fbf8f' : !isLoud ? '#6c6c7c' : min <= 5 ? '#ef5b5b' : '#f0b429'
+  return { text, color, isBold: isLoud && min <= 0 }
+}
 const kTok = (n: number) => (n >= 1000000 ? `${Math.round(n / 100000) / 10}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : `${n}`)
 const ctxLabel = (c: Context) => (c.window > 0 ? `${c.isGuess ? '≈' : ''}${kTok(c.tokens)}/${kTok(c.window)}` : '')
 const grouped = (n: number) => String(Math.max(0, Math.round(n))).replace(/\B(?=(\d{3})+(?!\d))/g, tr.sep)
@@ -850,7 +929,7 @@ function cacheMinutes(now: number) {
 }
 
 async function isCostlyMiss($: EngineInterface) {
-  return cacheMinutes(await $.clock.now()) === 0 && (await read($, context)).tokens >= CHEAP_MISS_TOKENS
+  return cacheMinutes(await $.clock.now()) === 0 && warnsMiss((await read($, context)).tokens)
 }
 
 const UK_TAG = /^uk(?![a-z])/i
@@ -880,19 +959,202 @@ async function applyLang($: EngineInterface) {
 
 const showsCache = (min: number, surface: string) => min >= 0 && (surface === 'desktop' || min <= CACHE_SHOW_BELOW)
 
+const assetPath = ($: EngineInterface, name: string) => `${$.plugin.root.replace(/\\/g, '/')}/assets/${name}`
+
+// a kind without its own file yet borrows the cache alert's sound — 2026-12-09
+async function soundFile($: EngineInterface, kind: Kind) {
+  const own = assetPath($, `${kind}.mp3`)
+  return (await $.fs.exists(own).catch(() => false)) ? own : assetPath($, 'cache-alert.mp3')
+}
+
+const winPath = (path: string) => path.replace(/\//g, '\\')
+
+// a toast's click lands on the desktop tab through the app's own link; a console has none, so focus.cs — 2026-12-10
+async function clickLink($: EngineInterface) {
+  const seen = isFull ? [] : await $.session.surfaces().catch(() => [])
+  return seen.some(x => x === 'desktop') ? `claude://resume?session=${await $.session.id()}` : ''
+}
+
+// an empty body = the sound alone — 2026-12-10
+async function sendAlert($: EngineInterface, kind: Kind, volume: number, body: string) {
+  const file = volume > 0 ? await soundFile($, kind) : ''
+  if (!file && !body) return
+  const title = body ? ALERT_TITLE : ''
+  const isWin = (await $.env.get('OS').catch(() => undefined)) === 'Windows_NT'
+  const env: Record<string, string> = isWin
+    ? {
+        PB_SOUND: file ? encodeURI(`file:///${file}`) : '',
+        PB_VOLUME: String(volume / 100),
+        PB_TITLE: title,
+        PB_BODY: xml(body),
+        PB_ICON: winPath(assetPath($, 'icon.png')),
+        PB_FOCUS: winPath(assetPath($, 'focus.cs')),
+        PB_EXE: winPath(`${await configDir($)}/mods/ClauDiscobombulating-focus.exe`),
+        PB_LINK: body ? xml(await clickLink($)) : '',
+      }
+    : {}
+  const argv = isWin ? ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ALERT_PS] : ['sh', '-c', ALERT_SH, 'sh', file, String(volume), title, body]
+  const r = await $.process.run(argv, { env, timeoutMs: 20000 }).catch(err => note($, `alert failed ${String(err)}`))
+  if (r?.exitCode) await note($, `alert exit ${r.exitCode} ${r.stderr.trim().slice(0, 200)}`)
+}
+
 async function alertCache($: EngineInterface) {
   $.ui.toast(tr.alertBody)
-  if ((await $.env.get('OS').catch(() => undefined)) === 'Windows_NT') {
-    const sound = encodeURI(`file:///${$.plugin.root.replace(/\\/g, '/')}/assets/cache-alert.mp3`)
-    // the PS script single-quotes these: an apostrophe doubles — 2026-10-11
-    const ps = (s: string) => s.replace(/'/g, "''")
-    const env = { PB_SOUND: sound, PB_TITLE: ps(ALERT_TITLE), PB_BODY: ps(tr.alertBody) }
-    const argv = ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ALERT_PS]
-    await $.process.run(argv, { env, timeoutMs: 20000 }).catch(err => note($, `alert failed ${String(err)}`))
+  await sendAlert($, 'cache', prefsCache.cacheVol, tr.alertBody)
+}
+
+// a `claude -p` run some agent started draws nowhere: nobody to notify — 2026-12-09
+const isAttended = async ($: EngineInterface) => (await $.session.surfaces().catch(() => [])).length > 0
+
+let rungAt = 0
+async function ring($: EngineInterface, kind: Exclude<Kind, 'cache'>) {
+  if (!prefsCache[kind] || !(await isAttended($))) return
+  const now = await $.clock.now()
+  if (now - rungAt < RING_GAP_MS) return
+  rungAt = now
+  await note($, `ring ${kind}`)
+  await sendAlert($, kind, prefsCache[`${kind}Vol`], { done: tr.ringDone, question: tr.ringQuestion, error: tr.ringError, limit: tr.ringLimit }[kind])
+}
+
+let turnSeq = 0
+let stopTasks: { id: string; type: string; description: string; command?: string }[] = []
+let hasCrons = false
+let failure = ''
+
+async function turnKind($: EngineInterface, answer: string): Promise<TurnKind> {
+  if (!answer.trim()) return 'waiting'
+  const rows = await read($, agents)
+  if (stopTasks.some(t => !/^(?:shell|monitor)$/i.test(t.type) || !!rows[t.id] || AGENT_CLI.test(t.command ?? ''))) return 'waiting'
+  const running = [...stopTasks.map(t => t.command || t.description), ...(hasCrons ? ['a scheduled wake-up of this session'] : [])]
+  const r = await $.model.complete({ model: 'haiku', effort: 'low', maxTokens: 1024, timeoutMs: 12000, prompt: kindPrompt(answer, running) }).catch(() => undefined)
+  return (r?.isAnswered ? parseKind(r.text) : undefined) ?? guessKind(answer, running.length)
+}
+
+async function isSmartDue($: EngineInterface) {
+  if (!prefsCache.smart || isCompacting || isCompactRun || !(await isAttended($))) return false
+  if ((await $.clock.now()) - (await read($, smartAt)) < SMART_GAP_MS) return false
+  const u = await $.session.usage().catch(() => undefined)
+  return (u?.context.tokens ?? 0) >= prefsCache.smartFrom
+}
+
+async function smartCompact($: EngineInterface, seq: number) {
+  const at = await $.clock.now()
+  await update($, smartAt, () => at)
+  const r = await $.model.complete({ from: {}, model: 'haiku', effort: 'medium', prompt: JUDGE_PROMPT, timeoutMs: 300000 }).catch(err => String(err))
+  const said = typeof r === 'string' ? r : r.isAnswered ? r.text : r.reason
+  await note($, `smart judge → ${said.trim().slice(0, 60)}`)
+  if (typeof r === 'string' || !r.isAnswered || !isTrue(r.text)) return
+  if (seq !== turnSeq || isBusy || isCompacting || isCompactRun || !prefsCache.smart) return
+  // a draft in the prompt box is the next task on its way: it would wait out the compact — 2026-12-09
+  const draftText = await $.prompt.read().then(b => b.text).catch(() => '')
+  if (draftText.trim()) return
+  $.ui.toast(tr.smartCompact)
+  isCompacting = true
+  try {
+    await compact($)
+  } finally {
+    isCompacting = false
+  }
+}
+
+async function afterTurn($: EngineInterface, seq: number, reason: string, answer: string) {
+  if (reason === 'aborted') return
+  if (reason !== 'answer') {
+    // StopFailure may land after the turn's end — 2026-12-10
+    await $.clock.sleep(300)
+    if (seq === turnSeq) await ring($, isLimit(failure, answer) ? 'limit' : 'error')
     return
   }
-  // the engine plays the clip with afplay on macOS and skips it where there is no player — 2026-10-06
-  await $.audio.play({ asset: 'assets/cache-alert.mp3' }).catch(err => note($, `alert failed ${String(err)}`))
+  const isSmart = await isSmartDue($)
+  if (!isSmart && ((!prefsCache.done && !prefsCache.question) || !(await isAttended($)))) return
+  const kind = await turnKind($, answer)
+  // the session turns idle a moment after the turn's end; busy past that = a background agent — 2026-12-09
+  await $.clock.sleep(300)
+  const status = (await $.session.info().catch(() => undefined))?.state?.status
+  await note($, `turn end: ${kind}${status ? ` (${status})` : ''}`)
+  if (seq !== turnSeq || isBusy || status === 'busy' || kind === 'waiting') return
+  if (kind === 'question') {
+    await ring($, 'question')
+    return
+  }
+  void ring($, 'done').catch(() => undefined)
+  if (isSmart) await smartCompact($, seq)
+}
+
+// the states that wait on the person's word; `dialog open` is a menu they opened themselves — 2026-12-09
+const ASKS = new Set(['permission prompt', 'input needed', 'goal proposal', 'sandbox request', 'worker request'])
+let waitSeq = 0
+let asking = 0
+
+async function askPerson($: EngineInterface, question: string, options: AskOptions) {
+  asking++
+  try {
+    return await $.ui.ask(question, options)
+  } finally {
+    asking--
+  }
+}
+
+let introDone = false
+let introBusy = false
+let introAfter = 0
+let introClaim = 0
+
+async function finishIntro($: EngineInterface) {
+  introDone = true
+  await $.store.set('intro', INTRO).catch(() => undefined)
+  await update($, intro, () => 0)
+}
+
+async function answerIntro($: EngineInterface, step: number, isYes: boolean) {
+  if (step === 1) {
+    await setPrefs($, { smart: isYes })
+    await update($, intro, () => 2)
+    return
+  }
+  await setPrefs($, { done: isYes, question: isYes, error: isYes, limit: isYes })
+  await finishIntro($)
+}
+
+async function askIntro($: EngineInterface) {
+  const options = [tr.introYes, tr.introNo]
+  const from = await $.clock.now()
+  const smart = await askPerson($, tr.introSmart, { options, header: 'Autocompact' }).catch(() => '')
+  const now = await $.clock.now()
+  if (!smart && now - from < INTRO_UNSEEN_MS) {
+    introAfter = now + 60000
+    return
+  }
+  await answerIntro($, 1, smart === tr.introYes)
+  const bell = await askPerson($, tr.introBell, { options, header: tr.grpAlerts.slice(0, 12) }).catch(() => '')
+  await answerIntro($, 2, bell === tr.introYes)
+}
+
+async function maybeIntro($: EngineInterface, now: number) {
+  introAfter ||= now + INTRO_WAIT_MS
+  if (introDone || introBusy || isBusy || isCompacting || isCompactRun || now < introAfter) return
+  introBusy = true
+  try {
+    if ((await $.store.get('intro').catch(() => undefined)) === INTRO) {
+      introDone = true
+      if (await read($, intro)) await update($, intro, () => 0)
+      return
+    }
+    const seen = await $.session.surfaces().catch(() => [])
+    if (!isFull) {
+      // the desktop band asks with its own buttons: a dialog outside a turn is untested there — 2026-12-09
+      if (seen.some(x => x === 'desktop') && !(await read($, intro))) await update($, intro, () => 1)
+      return
+    }
+    if (seen.length === 0) return
+    const claim = await $.store.get('introClaim').catch(() => undefined)
+    if (typeof claim === 'number' && claim !== introClaim && now - claim < INTRO_CLAIM_MS) return
+    introClaim = now
+    await $.store.set('introClaim', now).catch(() => undefined)
+    await askIntro($)
+  } finally {
+    introBusy = false
+  }
 }
 
 async function alertQuiet($: EngineInterface) {
@@ -962,25 +1224,41 @@ async function compactEffort($: EngineInterface, effort: string) {
   }
 }
 
-async function compact($: EngineInterface): Promise<boolean> {
+let isCompactRun = false
+let compactFailedAt = 0
+// a command may not run from inside a command's own hook: the typed /compact waits here for the next tick — 2026-12-10
+let typedCompact: string | undefined
+// a prompt typed during the compact runs when the queue frees up, maybe before the model is back: turn.step pins it here — 2026-12-09
+let compactHome: Live | undefined
+
+async function compact($: EngineInterface, instructions = ''): Promise<boolean> {
+  if (isCompactRun) return false
+  isCompactRun = true
+  try {
+    return await compactOnHaiku($, instructions)
+  } finally {
+    isCompactRun = false
+  }
+}
+
+async function compactOnHaiku($: EngineInterface, instructions: string) {
   const model = await $.session.model()
   // live is only polled in full mode, so desktop reads the effort from the app flag or saved settings — 2026-10-06
   const flagged = ((await $.settings.read({ source: 'flag' })) as SavedSettings).effortLevel
   const effort = (await read($, live)).effort || (isLevel(flagged) ? flagged : await savedEffort($, model))
   const fam = MODELS[modelIndex(model)]
-  const isMiss = (await isCostlyMiss($))
-  const isSwitch = isMiss && fam?.family !== 'haiku'
-  // high on a miss: Haiku writes the summary that decides what the context keeps — 2026-10-28
-  const target = isMiss ? 'high' : 'low'
-  const changed = isLevel(effort) && effort !== target
+  const isSwitch = fam?.family !== 'haiku'
+  const isRaise = isSwitch || effort !== 'high'
+  if (isSwitch) compactHome = { model, effort }
   try {
     if (isSwitch) {
       $.ui.toast(tr.compactOnHaiku)
       await runInjected($, 'model', 'haiku')
     }
     // effort goes after a model switch: the app re-sends its own at every switch — 2026-10-10
-    if (changed) await compactEffort($, target)
-    await runInjected($, 'compact')
+    if (isRaise) await compactEffort($, 'high')
+    const r = await runInjected($, 'compact', instructions || undefined)
+    await note($, `compact on haiku → ${(r.text ?? '').slice(0, 90)}`)
     const doneAt = await $.clock.now()
     await update($, compactedAt, () => doneAt)
     await update($, sinceCompact, () => 0)
@@ -988,7 +1266,8 @@ async function compact($: EngineInterface): Promise<boolean> {
   } catch (err) {
     $.ui.toast(tr.compactFailed)
     await note($, `compact failed ${String(err)}`)
-    const failAt = await $.clock.now()
+    compactFailedAt = await $.clock.now()
+    const failAt = compactFailedAt
     await update($, compactedAt, () => failAt)
     return false
   } finally {
@@ -996,28 +1275,133 @@ async function compact($: EngineInterface): Promise<boolean> {
       await runInjected($, 'model', fam?.id ?? model).catch(() => undefined)
       await update($, live, l => ({ ...l, model }))
     }
-    if (isLevel(effort) && (isSwitch || changed)) {
-      await compactEffort($, effort).catch(() => undefined)
+    if (isRaise && (isSwitch || isLevel(effort))) {
+      await compactEffort($, isLevel(effort) ? effort : 'auto').catch(() => undefined)
       await update($, live, l => ({ ...l, effort }))
     }
+    compactHome = undefined
   }
 }
 
 const checkEveryMs = (p: number) => (p >= 95 ? 1000 : p >= 90 ? 30000 : p >= 75 ? 60000 : 300000)
 
+type BoolPref = { [K in keyof Prefs]: Prefs[K] extends boolean ? K : never }[keyof Prefs]
+type TokenPref = 'smartFrom' | 'missFrom'
+type VolumePref = 'doneVol' | 'questionVol' | 'errorVol' | 'limitVol' | 'cacheVol'
+
+const VOLUMES: VolumePref[] = ['doneVol', 'questionVol', 'errorVol', 'limitVol', 'cacheVol']
+const PREFS_EVERY_MS = 30000
+let prefsAt = 0
+let prefsSeq = 0
+
 async function loadPrefs($: EngineInterface) {
-  const get = async (key: keyof Prefs) => {
+  const seq = prefsSeq
+  const got: Record<string, unknown> = {}
+  for (const [key, plain] of Object.entries(PREF_DEFAULTS)) {
     const v = await $.store.get(key).catch(() => undefined)
-    return typeof v === 'boolean' ? v : PREF_DEFAULTS[key]
+    const fallback = key === 'limit' ? got.error : plain
+    got[key] = typeof v === typeof fallback ? v : fallback
   }
-  prefsCache = { autoCompact: await get('autoCompact'), updateNotify: await get('updateNotify'), silentUpdate: await get('silentUpdate') }
-  await update($, prefs, () => prefsCache)
+  // a press that landed during the reads is newer than they are — 2026-12-09
+  if (seq !== prefsSeq) return
+  prefsCache = got as Prefs
+  await mirrorPrefs($)
 }
 
-async function togglePref($: EngineInterface, key: keyof Prefs) {
-  prefsCache = { ...prefsCache, [key]: !prefsCache[key] }
-  await $.store.set(key, prefsCache[key]).catch(() => undefined)
+const samePrefs = (a: Prefs) => Object.entries(prefsCache).every(([key, v]) => a[key as keyof Prefs] === v)
+
+async function mirrorPrefs($: EngineInterface) {
+  if (!samePrefs(await read($, prefs))) await update($, prefs, () => prefsCache)
+}
+
+async function setPrefs($: EngineInterface, patch: Partial<Prefs>) {
+  prefsSeq++
+  prefsCache = { ...prefsCache, ...patch }
   await update($, prefs, () => prefsCache)
+  for (const [key, v] of Object.entries(patch)) await $.store.set(key, v).catch(() => undefined)
+}
+
+const togglePref = ($: EngineInterface, key: BoolPref) => setPrefs($, { [key]: !prefsCache[key] })
+function nudgeTokens($: EngineInterface, key: TokenPref, dir: number) {
+  const step = TOKEN_STEPS[key]
+  return setPrefs($, { [key]: clamp((Math.round(prefsCache[key] / step) + dir) * step, step, 950000) })
+}
+
+let previewTimer: Timer | undefined
+
+async function nudgeVolume($: EngineInterface, keys: VolumePref[], kind: Kind, dir: number) {
+  const top = Math.max(...keys.map(k => prefsCache[k]))
+  const volume = clamp(top + dir * VOLUME_STEP, 0, 100)
+  await setPrefs($, Object.fromEntries(keys.map(k => [k, volume])))
+  previewTimer?.cancel()
+  previewTimer = $.clock.after(400, () => void sendAlert($, kind, volume, ''))
+}
+
+type SettingRow = { id: string; label: string; on?: boolean; press?: () => unknown; value?: string; nudge?: (dir: number) => unknown }
+type SettingGroup = { id: string; title: string; rows: SettingRow[] }
+
+function settingGroups($: EngineInterface, p: Prefs): SettingGroup[] {
+  const flip = (id: BoolPref, label: string): SettingRow => ({ id, label, on: p[id], press: () => togglePref($, id) })
+  const tokens = (id: TokenPref, label: string): SettingRow => ({ id, label, value: kTok(p[id]), nudge: dir => nudgeTokens($, id, dir) })
+  const volume = (id: VolumePref, kind: Kind) => ({ value: `${p[id]}%`, nudge: (dir: number) => nudgeVolume($, [id], kind, dir) })
+  const isEven = VOLUMES.every(k => p[k] === p[VOLUMES[0]!])
+  return [
+    { id: 'compact', title: 'Compact', rows: [flip('autoCompact', tr.setAutoCompact), flip('smart', tr.setSmart), tokens('smartFrom', tr.setSmartFrom)] },
+    { id: 'miss', title: tr.grpMiss, rows: [flip('missWarn', tr.setMissWarn), tokens('missFrom', tr.setMissFrom)] },
+    {
+      id: 'alerts',
+      title: tr.grpAlerts,
+      rows: [
+        { ...flip('done', tr.setDone), ...volume('doneVol', 'done') },
+        { ...flip('question', tr.setQuestion), ...volume('questionVol', 'question') },
+        { ...flip('error', tr.setError), ...volume('errorVol', 'error') },
+        { ...flip('limit', tr.setLimit), ...volume('limitVol', 'limit') },
+        { id: 'cacheVol', label: tr.setCacheVol, ...volume('cacheVol', 'cache') },
+        { id: 'allVol', label: tr.setAllVol, value: isEven ? `${p.doneVol}%` : '≠', nudge: dir => nudgeVolume($, VOLUMES, 'done', dir) },
+      ],
+    },
+    { id: 'update', title: tr.grpUpdate, rows: [flip('updateNotify', tr.setUpdateNotify), flip('silentUpdate', tr.setSilentUpdate)] },
+  ]
+}
+
+const VALUE_COLS = 5
+
+// surfaces other than the terminal draw native buttons: no padding, no hover scopes — 2026-12-09
+function plainSettings($: EngineInterface, ui: Pick<Elements['desktop'], 'Box' | 'Button' | 'Text'>, p: Prefs, width: number, rowGap = 0): RenderElement {
+  const { Box, Button, Text } = ui
+  return (
+    <Box key="settings-plain" flexDirection="column" gap={1}>
+      {settingGroups($, p).map(g => (
+        <Box key={g.id} flexDirection="column" gap={rowGap}>
+          <Text bold>{g.title}</Text>
+          {g.rows.map(row => (
+            <Box key={row.id} flexDirection="row" alignItems="center" justifyContent="space-between" width={Math.min(width, 60)}>
+              <Text>{row.label}</Text>
+              <Box flexDirection="row" alignItems="center" gap={1}>
+                {row.nudge ? <Button key={`${row.id}-down`} label="−" onPress={() => void row.nudge?.(-1)} /> : null}
+                {row.nudge ? <Text>{row.value ?? ''}</Text> : null}
+                {row.nudge ? <Button key={`${row.id}-up`} label="+" onPress={() => void row.nudge?.(1)} /> : null}
+                {row.press ? <Button key={row.id} label={row.on ? `● ${tr.on}` : `○ ${tr.off}`} onPress={() => void row.press?.()} /> : null}
+              </Box>
+            </Box>
+          ))}
+        </Box>
+      ))}
+    </Box>
+  )
+}
+
+async function toggleSettingsPane($: EngineInterface) {
+  const isOpen = (await $.ui.panes().catch(() => [])).some(x => x.id === PREFS_PANE)
+  if (isOpen) {
+    await $.ui.close({ id: PREFS_PANE })
+    return
+  }
+  const r = await $.ui.open({ id: PREFS_PANE, title: tr.settings }).catch(() => undefined)
+  if (r?.isPlaced) return
+  // an app that seats no pane gets the settings in the band itself — 2026-12-09
+  await $.ui.close({ id: PREFS_PANE }).catch(() => undefined)
+  await update($, settings, v => !v)
 }
 
 async function autoCompact($: EngineInterface) {
@@ -1081,9 +1465,7 @@ async function lastSession($: EngineInterface) {
 async function resume($: EngineInterface, surface: string) {
   const text = surface === 'terminal' ? RESUME_TERMINAL : RESUME_OTHER
   if ((await isCostlyMiss($)) && !(await alertQuiet($))) {
-    const answer = await $.ui
-      .ask(tr.resumeAsk, [tr.yes, tr.no])
-      .catch(() => '')
+    const answer = await askPerson($, tr.resumeAsk, { options: [tr.yes, tr.no] }).catch(() => '')
     if (answer !== tr.yes) return
   }
   await note($, `resume → ${text}`)
@@ -1111,6 +1493,11 @@ async function poll($: EngineInterface) {
   if (polling) return
   polling = true
   try {
+    if (typedCompact !== undefined) {
+      const args = typedCompact
+      typedCompact = undefined
+      void compact($, args)
+    }
     if (isFull) await fireTimer($)
     const tick = await $.clock.now()
     if (!lastActive) lastActive = await read($, activeAt)
@@ -1118,12 +1505,17 @@ async function poll($: EngineInterface) {
     const left = cacheMinutes(tick)
     if (left !== (await read($, cacheLeft))) await update($, cacheLeft, () => left)
     const quiet = await alertQuiet($)
-    if (!quiet && left > 0 && left <= ALERT_MIN && (await read($, alerted)) !== lastActive) {
+    if (!quiet && left > 0 && left <= ALERT_MIN && warnsMiss((await read($, context)).tokens) && (await read($, alerted)) !== lastActive) {
       await update($, alerted, () => lastActive)
       void alertCache($).catch(() => undefined)
     }
     await adoptShared($).catch(() => undefined)
     await resync($).catch(() => undefined)
+    if (tick - prefsAt >= PREFS_EVERY_MS) {
+      prefsAt = tick
+      await loadPrefs($).catch(() => undefined)
+    }
+    void maybeIntro($, tick).catch(err => note($, `intro failed ${String(err)}`))
     const u = await $.session.usage().catch(() => undefined)
     const c = u?.context
     if (c) {
@@ -1495,7 +1887,7 @@ const lines = (t: string) => t.split('\n').map(l => l.trim()).filter(Boolean)
 
 // a running turn or a live subagent would die with the process — 2026-11-03
 async function canRelaunch($: EngineInterface) {
-  return !isBusy && !isCompacting && Object.keys(await read($, agents)).length === 0
+  return !isBusy && !isCompacting && !isCompactRun && Object.keys(await read($, agents)).length === 0
 }
 
 // the old window dies with its process (VTE closes the pty), so the session reopens in a new one — 2026-11-03
@@ -1809,8 +2201,7 @@ async function resync($: EngineInterface) {
   if (countOn !== (await read($, countMode))) await update($, countMode, () => countOn)
   if (latestSeen !== (await read($, latest))) await update($, latest, () => latestSeen)
   if (compactedKey && compactedKey !== (await read($, compactedFor))) await update($, compactedFor, () => compactedKey)
-  const p = await read($, prefs)
-  if (p.autoCompact !== prefsCache.autoCompact || p.updateNotify !== prefsCache.updateNotify || p.silentUpdate !== prefsCache.silentUpdate) await update($, prefs, () => prefsCache)
+  await mirrorPrefs($)
 }
 
 async function enableFull($: EngineInterface, why: string) {
@@ -1846,6 +2237,7 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
   let treeMax = 0
   let agentsMax = 0
   let lastWheel = 0
+  let settingWheel = new Map<number, (dir: number) => unknown>()
 
   on('session.start', async ($, e, next) => {
     const r = await next(e)
@@ -1947,6 +2339,8 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     // a subagent raises turn.complete (no turn.start): guard main-loop state — 2026-10-06
     if (e.agentId) return next(e)
     isBusy = true
+    turnSeq++
+    failure = ''
     turnId = e.turnId
     lastActive = await $.clock.now()
     await update($, activeAt, () => lastActive)
@@ -1984,11 +2378,37 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     lastActive = await $.clock.now()
     await update($, activeAt, () => lastActive)
     await countSinceCompact($)
+    const seq = ++turnSeq
+    void afterTurn($, seq, e.reason, e.answer).catch(err => note($, `turn end failed ${String(err)}`))
+    return next(e)
+  })
+
+  on('classic.Stop', async ($, e, next) => {
+    stopTasks = e.background_tasks ?? []
+    hasCrons = (e.session_crons ?? []).length > 0
+    return next(e)
+  })
+
+  on('classic.StopFailure', async ($, e, next) => {
+    if (!e.agent_id) failure = e.error
+    return next(e)
+  })
+
+  on('session.state', async ($, e, next) => {
+    const seq = ++waitSeq
+    const why = e.waitingFor ?? ''
+    if (e.status === 'waiting' && !asking && ASKS.has(why)) {
+      // a prompt some hook answers by itself is gone within the second — 2026-12-09
+      $.clock.after(1000, () => {
+        if (seq === waitSeq) void ring($, 'question').catch(() => undefined)
+      })
+    }
     return next(e)
   })
 
   on('turn.step', async function* ($, e, next) {
     if (stepEffort && !e.agentId) e = { ...e, effort: stepEffort as 'low' }
+    if (compactHome && !e.agentId) e = { ...e, model: compactHome.model, ...(isLevel(compactHome.effort) ? { effort: compactHome.effort as 'low' } : {}) }
     if (isFull && !e.agentId && isLevel(e.effort)) {
       const p = await read($, pending)
       const cur = await read($, live)
@@ -2042,6 +2462,20 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
 
   on('command.run', { command: 'effort' }, onCommand)
   on('command.run', { command: 'model' }, onCommand)
+
+  // a warm cache makes /model ask "Switch model?", which nobody is there to answer in an automatic compact — 2026-12-10
+  on('classic.PreModelSwitch', async (_$, e, next) => {
+    const r = await next(e)
+    return isCompactRun && !r.permissionDecision && !r.block ? { ...r, permissionDecision: 'allow' } : r
+  })
+
+  on('command.run', { command: 'compact' }, async ($, e, next) => {
+    if (injected > 0 || e.origin.kind === 'plugin' || isCompactRun || !(await isAttended($))) return next(e)
+    // after a failed pass on Haiku the next /compact is Claude Code's own, or nobody could compact at all — 2026-12-09
+    if ((await $.clock.now()) - compactFailedAt < COMPACT_GRACE_MS) return next(e)
+    typedCompact = e.args
+    return { text: tr.compactOnHaiku }
+  })
 
   on('tool.call', { tool: 'mcp__ClauDiscobombulating__probe' }, async $ => {
     try {
@@ -2117,41 +2551,69 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
       const ls = await read($, limits)
       const cache = await read($, cacheLeft)
       const ctxTokens = (await read($, context)).tokens
-      if (ls.length === 0 && cache < 0) return next(e)
+      const prefsNow = { ...PREF_DEFAULTS, ...(await read($, prefs)) }
+      const step = await read($, intro)
+      const isSetting = await read($, settings)
+      if (ls.length === 0 && cache < 0 && !step && !isSetting) return next(e)
       // desktop footer slot is ≈220 px and clips, so everything sits in this band; Svg drew nothing in the footer — 2026-10-06
       const { Box, Button, Text } = $.ui.resolve(e)
       const now = Date.now()
       const fill = '#262626'
-      const pill = (key: string, kids: unknown[]) => (
-        <Box key={key} flexDirection="row" alignItems="center" gap={1} paddingX={1} backgroundColor={fill}>
+      const cells = (key: string, kids: unknown[]) => (
+        <Box key={key} flexDirection="row" alignItems="center" gap={1}>
           {kids}
         </Box>
       )
-      return (
-        <Box flexDirection="row" alignItems="center" justifyContent="space-between" width={e.props.bodyColumns}>
-          <Box flexDirection="row" alignItems="center" gap={2}>
+      const bar = e.props.bodyColumns >= 120 ? 10 : e.props.bodyColumns >= 84 ? 6 : 0
+      const look = cacheLook(cache, ctxTokens)
+      // a band Button is drawn taller than its 1 row of layout: wrapped rows overlap without rowGap — 2026-12-10
+      const band = (
+        <Box key="band" flexDirection="row" flexWrap="wrap" alignItems="center" justifyContent="space-between" columnGap={3} rowGap={2} width={e.props.bodyColumns}>
+          <Box key="status" flexDirection="row" flexWrap="wrap" alignItems="center" columnGap={3}>
             {ls.slice(0, 2).map(l => {
               const c = tone(l.percentUsed)
-              const n = Math.round(Math.min(l.percentUsed, 100) / 10)
-              return pill(l.kind, [
+              const n = Math.round((Math.min(l.percentUsed, 100) / 100) * bar)
+              return cells(l.kind, [
                 <Text key="n" dimColor>{shortName(l.kind)}</Text>,
-                <Text key="b">
-                  <Text color={c}>{'━'.repeat(n)}</Text>
-                  <Text color="gray">{'─'.repeat(10 - n)}</Text>
-                </Text>,
+                bar ? (
+                  <Text key="b">
+                    <Text color={c}>{'━'.repeat(n)}</Text>
+                    <Text color="gray">{'─'.repeat(bar - n)}</Text>
+                  </Text>
+                ) : null,
                 <Text key="p" bold color={c}>{Math.round(l.percentUsed)}%</Text>,
                 l.resetsAt ? <Text key="r" dimColor>↻ {resetIn(l.resetsAt, now)}</Text> : null,
               ])
             })}
-            <Button key="compact" label="⇊ Compact" onPress={() => compact($)} />
+            {showsCache(cache, e.surface)
+              ? cells('cache', [
+                  <Text key="t" bold={look.isBold} color={look.color}>
+                    {look.text}
+                  </Text>,
+                ])
+              : null}
           </Box>
-          {showsCache(cache, e.surface)
-            ? pill('cache', [
-                <Text key="t" bold={cache <= 0} color={cacheColor(cache)}>
-                  {cacheText(cache, ctxTokens)}
-                </Text>,
-              ])
-            : null}
+          <Box key="actions" flexDirection="row" alignItems="center" gap={1}>
+            <Button key="compact" label="⇊ Compact" onPress={() => compact($)} />
+            <Button key="resume" label="⟲ Resume" onPress={() => resume($, e.surface)} />
+            <Button key="settings" label="⚙" onPress={() => toggleSettingsPane($)} />
+          </Box>
+        </Box>
+      )
+      if (!step && !isSetting) return band
+      return (
+        <Box flexDirection="column" gap={1} width={e.props.bodyColumns}>
+          {isSetting ? plainSettings($, { Box, Button, Text }, prefsNow, e.props.bodyColumns, 2) : null}
+          {step ? (
+            <Box key="intro" flexDirection="column" gap={1} paddingX={1} paddingY={1} backgroundColor={fill}>
+              <Text>{step === 1 ? tr.introSmart : tr.introBell}</Text>
+              <Box flexDirection="row" gap={1}>
+                <Button key={`intro-yes-${step}`} variant="primary" label={tr.introYes} onPress={() => answerIntro($, step, true)} />
+                <Button key={`intro-no-${step}`} label={tr.introNo} onPress={() => answerIntro($, step, false)} />
+              </Box>
+            </Box>
+          ) : null}
+          {ls.length === 0 && cache < 0 ? null : band}
         </Box>
       )
     }
@@ -2246,6 +2708,14 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     // pointer rows count from the window's first row, the zones from the tree's — 2026-10-11
     const row = e.pointer?.row === undefined ? undefined : e.pointer.row + e.offset
     if (row === undefined || e.origin.kind !== 'person') return next(e)
+    const turn = settingWheel.get(row)
+    if (turn) {
+      const at = Date.now()
+      if (at - lastWheel < WHEEL_GAP_MS) return {}
+      lastWheel = at
+      await turn(e.by < 0 ? 1 : -1)
+      return {}
+    }
     const zone = within(row, paneRows.tree)
       ? 'tree'
       : within(row, paneRows.agents)
@@ -2286,7 +2756,8 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     const { Box, Button, Input, Text } = $.ui.resolve(e)
     const width = Math.max(18, e.props.bodyColumns)
     const latestV = await read($, latest)
-    const prefsNow = await read($, prefs)
+    const prefsNow = { ...PREF_DEFAULTS, ...(await read($, prefs)) }
+    settingWheel = new Map()
     const hasUpdate = !!latestV && newerThan(latestV, pluginVersion) && prefsNow.updateNotify && !prefsNow.silentUpdate
     const headRows = hasUpdate ? 4 : 3
     const name = [...$.plugin.name]
@@ -2403,52 +2874,76 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     if (await read($, settings)) {
       paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, -1], agents: [-1, -1] }
       const innerW = Math.max(1, width - 2)
-      // a row's text is padded to the inside width, so one Button covers it and its hover inverts one bar — 2026-11-03
-      const rowHit = (key: string, scope: string, onPress: () => unknown, r: number) => [
-        <Box key={`${key}-bl`} position="absolute" top={r + 1} left={0}>
-          <Button key={`${key}-bl`} plain onPress={onPress} hover={{ scope, inverse: true }}>
+      const groups = settingGroups($, prefsNow)
+      groups.at(-1)?.rows.push({ id: 'back', label: tr.back, press: () => update($, settings, () => false) })
+      const boxRows = groups.reduce((n, g) => n + g.rows.length + 2, 0)
+      const apart = body >= headRows + boxRows + groups.length ? 1 : 0
+      const lineOf = new Map<string, number>()
+      let line = headRows
+      for (const g of groups) {
+        line += apart
+        g.rows.forEach((row, r) => {
+          lineOf.set(row.id, r + 1)
+          if (row.nudge) settingWheel.set(line + r + 1, row.nudge)
+        })
+        line += g.rows.length + 2
+      }
+      const border = (row: SettingRow, isRight: boolean) => (
+        <Box key={`${row.id}-${isRight ? 'br' : 'bl'}`} position="absolute" top={lineOf.get(row.id) ?? 0} {...(isRight ? { right: 0 } : { left: 0 })}>
+          <Button key={`${row.id}-${isRight ? 'br' : 'bl'}`} plain onPress={() => void row.press?.()} hover={{ scope: `set-${row.id}`, inverse: true }}>
             <Text color="#6c6c7c">{'│'}</Text>
           </Button>
-        </Box>,
-        <Box key={`${key}-br`} position="absolute" top={r + 1} right={0}>
-          <Button key={`${key}-br`} plain onPress={onPress} hover={{ scope, inverse: true }}>
-            <Text color="#6c6c7c">{'│'}</Text>
-          </Button>
-        </Box>,
-      ]
-      const prefRow = (id: string, key: keyof Prefs, label: string, value: boolean) => {
-        const mark = value ? `● ${tr.on}` : `○ ${tr.off}`
-        const room = Math.max(1, innerW - cells(mark) - 2)
-        const shown = cells(label) > room ? `${label.slice(0, Math.max(1, room - 1))}…` : label
+        </Box>
+      )
+      // a row's text is padded to its width, so one Button covers it and its hover inverts one bar — 2026-11-03
+      const settingRow = (row: SettingRow) => {
+        const mark = row.on === undefined ? '' : row.nudge ? (row.on ? '●' : '○') : row.on ? `● ${tr.on}` : `○ ${tr.off}`
+        const tail = row.nudge ? VALUE_COLS + 6 : 0
+        const room = Math.max(1, innerW - tail - 1 - (mark ? cells(mark) + 1 : 0))
+        const label = cells(row.label) > room - 1 ? `${row.label.slice(0, Math.max(1, room - 2))}…` : row.label
+        const text = ` ${fit(label, room)}${mark ? `${mark} ` : ''}`
+        const color = row.on === undefined ? '#9a9aab' : row.on ? '#3fbf8f' : '#6c6c7c'
+        const { nudge } = row
         return (
-          <Button key={id} plain onPress={() => togglePref($, key)} hover={{ scope: id, inverse: true }}>
-            <Text color={value ? '#3fbf8f' : '#6c6c7c'}>{` ${fit(shown, room)}${mark} `}</Text>
-          </Button>
+          <Box key={`row-${row.id}`} flexDirection="row" height={1} width={innerW}>
+            {row.press ? (
+              <Button key={row.id} plain onPress={() => void row.press?.()} hover={{ scope: `set-${row.id}`, inverse: true }}>
+                <Text color={color}>{text}</Text>
+              </Button>
+            ) : (
+              <Text color={color}>{text}</Text>
+            )}
+            {nudge ? (
+              <Button key={`${row.id}-down`} plain onPress={() => void nudge(-1)}>
+                <Text color="#9a9aab">{' ◀ '}</Text>
+              </Button>
+            ) : null}
+            {nudge ? <Text bold color={row.on === false ? '#6c6c7c' : '#e6e6ef'}>{centred(row.value ?? '', VALUE_COLS)}</Text> : null}
+            {nudge ? (
+              <Button key={`${row.id}-up`} plain onPress={() => void nudge(1)}>
+                <Text color="#9a9aab">{' ▶ '}</Text>
+              </Button>
+            ) : null}
+          </Box>
         )
       }
-      const backPress = () => update($, settings, () => false)
       return (
-        <Box flexDirection="column" width={width} height={body} overflow="hidden" backgroundColor="black">
+        <Box flexDirection="column" width={width} height={Math.max(body, line)} overflow="hidden" backgroundColor="black">
           {banner}
-          {gap ? <Box height={1} /> : null}
-          {framed(
-            'settings',
-            tr.settings,
-            <Box flexDirection="column" width={width}>
-              <Box flexDirection="column" borderStyle="round" borderColor="#6c6c7c" width={width}>
-                {prefRow('set-autoCompact', 'autoCompact', tr.setAutoCompact, prefsNow.autoCompact)}
-                {prefRow('set-updateNotify', 'updateNotify', tr.setUpdateNotify, prefsNow.updateNotify)}
-                {prefRow('set-silentUpdate', 'silentUpdate', tr.setSilentUpdate, prefsNow.silentUpdate)}
-                <Button key="settings-back" plain onPress={backPress} hover={{ scope: 'set-back', inverse: true }}>
-                  <Text color="#9a9aab">{` ${fit(tr.back, innerW - 2)} `}</Text>
-                </Button>
-              </Box>
-              {rowHit('set-autoCompact', 'set-autoCompact', () => togglePref($, 'autoCompact'), 0)}
-              {rowHit('set-updateNotify', 'set-updateNotify', () => togglePref($, 'updateNotify'), 1)}
-              {rowHit('set-silentUpdate', 'set-silentUpdate', () => togglePref($, 'silentUpdate'), 2)}
-              {rowHit('settings-back', 'set-back', backPress, 3)}
-            </Box>,
-          )}
+          {groups.map(g => (
+            <Box key={`group-${g.id}`} flexDirection="column" paddingTop={apart} width={width}>
+              {framed(
+                `set-${g.id}`,
+                g.title,
+                <Box flexDirection="column" width={width}>
+                  <Box flexDirection="column" borderStyle="round" borderColor="#6c6c7c" width={width}>
+                    {g.rows.map(settingRow)}
+                  </Box>
+                  {g.rows.filter(row => row.press).flatMap(row => (row.nudge ? [border(row, false)] : [border(row, false), border(row, true)]))}
+                </Box>,
+              )}
+            </Box>
+          ))}
         </Box>
       )
     }
@@ -2505,7 +3000,6 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     const countdown = `${tr.via} ${inFor(fireAt - Date.now())}`
     // 2 cols each side, less only when the pane is too narrow for them — 2026-10-31
     const pillW = Math.min(Math.max(cells(pillText), cells(countdown)) + 4, width - 4 - 17 - 2)
-    const centre = (s: string, w: number) => fit(' '.repeat(Math.max(0, Math.floor((w - cells(s)) / 2))) + s, w)
     const card = (key: string, label: string, color: string, cardW: number, onPress: () => unknown) => {
       const inner = cardW - 2
       const left = Math.max(0, Math.floor((inner - cells(label)) / 2))
@@ -2674,7 +3168,7 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
                 </Box>
                 <Box key={pillKey} flexDirection="column">
                   <Text color={pillBg} hover={{ scope: pillKey, color: pillColor }}>{'▁'.repeat(pillW)}</Text>
-                  {bigPart(`${pillKey}-t`, [pillText, countdown].map(s => centre(s, pillW)), pillColor, pillPress, pillBg, 0, pillKey)}
+                  {bigPart(`${pillKey}-t`, [pillText, countdown].map(s => centred(s, pillW)), pillColor, pillPress, pillBg, 0, pillKey)}
                   <Text color={pillBg} hover={{ scope: pillKey, color: pillColor }}>{'▔'.repeat(pillW)}</Text>
                 </Box>
               </Box>
@@ -2818,6 +3312,16 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     return fadeTree(pane, fadeK, FG_RGB, (text, color) => <Text color={color}>{text}</Text>) as RenderElement
   })
 
+  on('ui.render', { component: 'Pane', requestId: PREFS_PANE }, async ($, e) => {
+    const { Box, Button, Text } = $.ui.resolve(e)
+    const p = { ...PREF_DEFAULTS, ...(await read($, prefs)) }
+    return (
+      <Box flexDirection="column" paddingX={1} width={e.props.bodyColumns}>
+        {plainSettings($, { Box, Button, Text }, p, e.props.bodyColumns - 2)}
+      </Box>
+    )
+  })
+
   on('ui.render', { component: 'SessionMode' }, async ($, e, next) => {
     if (e.surface === 'desktop') return next(e)
     const ls = await read($, limits)
@@ -2826,13 +3330,16 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     if (ls.length === 0 && cache < 0) return next(e)
     const { Box, Button, Text } = $.ui.resolve(e)
     const now = Date.now()
+    // read only so a changed threshold redraws the cache label — 2026-12-09
+    await read($, prefs)
+    const look = cacheLook(cache, ctxTokens)
     const isAt = await read($, showResetAt)
     const five = ls.find(l => l.kind === 'five_hour')?.resetsAt
     const fiveLabel = five ? (isAt ? `${tr.at} ${two(new Date(five).getHours())}:${two(new Date(five).getMinutes())}` : resetIn(five, now)) : ''
     return (
       <Box flexDirection="row" gap={2}>
         {e.props.modes.length > 0 ? <Text dimColor>{e.props.modes.join(' & ')}</Text> : null}
-        {showsCache(cache, e.surface) ? <Text bold={cache <= 0} color={cacheColor(cache)}>{cacheText(cache, ctxTokens)}</Text> : null}
+        {showsCache(cache, e.surface) ? <Text bold={look.isBold} color={look.color}>{look.text}</Text> : null}
         {ls.slice(0, 3).map(l => {
           const n = Math.round(Math.min(l.percentUsed, 100) / 10)
           return (

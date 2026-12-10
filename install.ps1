@@ -123,6 +123,8 @@ if ($Uninstall) {
   if ((Test-Path $OcDir) -and $PSCmdlet.ShouldProcess($OcDir, 'remove opencode plugin')) { Remove-Item -Recurse -Force $OcDir }
   if ((Test-Path $PiExtDir) -and $PSCmdlet.ShouldProcess($PiExtDir, 'remove pi extension')) { Remove-Item -Recurse -Force $PiExtDir }
   foreach ($p in $CcFiles) { if ((Test-Path $p) -and $PSCmdlet.ShouldProcess($p, 'remove Command Code mod')) { Remove-Item -Force $p } }
+  $focusExe = Join-Path $ConfigDir 'mods/ClauDiscobombulating-focus.exe'
+  foreach ($p in @('HKCU:\Software\Classes\claudiscobombulating', 'HKCU:\Software\Classes\AppUserModelId\ClauDiscobombulating', $focusExe)) { if ((Test-Path $p) -and $PSCmdlet.ShouldProcess($p, 'remove notification handler')) { Remove-Item -Recurse -Force $p } }
   if (-not $WhatIfPreference) { Write-Host 'ClauDiscobombulating removed.' }
   return
 }

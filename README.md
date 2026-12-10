@@ -10,19 +10,26 @@ Mod for Claude Code (console + Claude desktop), plus a sidebar plugin for openco
 | --- | --- | --- |
 | Usage limits (5h, 7d) | footer | band above prompt |
 | Cache timer | footer (after 5 min idle) | band above prompt (always) |
-| Cache alert (toast + sound, 10 min before miss; off at 99%+ limits or right after a compact) | yes | yes |
+| Cache alert (toast + sound, 10 min before miss, from 250k tokens; off at 99%+ limits or right after a compact) | yes | yes |
 | Auto compact at 99% of the 5h limit | yes | yes |
+| Smart autocompact (opt-in) | yes | yes |
+| Notifications: done, question, error, limit reached (opt-in) | yes | yes |
+| Settings | `⚙` in the pane | `⚙` in the band |
 | Model / effort pickers | above prompt | - |
 | Context usage counter | above the prompt (right), click → live full count | under the prompt |
 | Dancing Clawd (click the pane's name) | yes | - |
-| Side pane: message timer, Sessions, Resume, Compact, model, effort | yes | - |
+| Compact, Resume | pane | band above prompt |
+| Side pane: message timer, Sessions, model, effort | yes | - |
 
 - **Auto compact:** when the 5h limit reaches 99%, a running turn is stopped and `/compact` runs, once per 5h window. Not when the 5h limit resets in less than 59 min: waiting is cheaper. Better a controlled compact now than the work dying on its own and re-reading the whole context after the reset. It does not resume the work afterwards. Skipped when a compaction (manual or the engine's own) already ran in the last 10 min. The limit is checked every 5 min below 75%, every minute from 75%, every 30 s from 90%, every second from 95%.
 - **Sessions** opens `/resume`. **Resume** sends `--resume` (console) and asks first when cache is already missed — not asked at 99%+ limits or right after a compact.
-- **Compact** on cache miss: switches to Haiku at high effort (1M window now), compacts, restores model + effort.
+- **Compact** (the button, both auto compacts, a typed `/compact`) always runs on Haiku at high effort, then restores model + effort. While it runs, a session opened elsewhere starts on Haiku: Claude Code saves the switch as the default.
+- **Smart autocompact** (off until you say yes): from 400k tokens of context, after a final answer (not a question, not a "waiting for a subagent" note, at most once in 15 min) Haiku reads the whole session and answers one thing: is the task really finished? Yes → compact. Anything unfinished, or details that may still matter → nothing happens.
+- **Notifications** (off until you say yes): system toast + sound when Claude has finished, asks you something, failed with an error or hit the usage limit. Silent while Claude waits for subagents or background work. Each kind has its own switch and volume (40% by default). Windows: a click on the toast opens the exact terminal tab or Claude desktop session it came from (for that the mod compiles `plugin/assets/focus.cs` into `~/.claude/mods/ClauDiscobombulating-focus.exe` and registers the `claudiscobombulating:` link for your user; `install.ps1 -Uninstall` removes both).
+- **Cache miss warning**: the alert, the red `⚠ Cache Miss` and the Resume question appear from 250k tokens; switch and threshold are in the settings.
 - **Language:** Ukrainian when the system language is Ukrainian, English otherwise (`d`, `h`, `m`, `send`, `cancel`, …). Force it with env `CLAUDISCOBOMBULATING_LANG=uk` or `en`.
 - **Limits shared between sessions:** every session shows the freshest limits, not only after its own first reply. Works on Windows, macOS and Linux.
-- Cache alert sound: `plugin/assets/cache-alert.mp3`, installed with the plugin. Windows: system toast + sound. macOS: sound (system player, `afplay`) + in-app toast. Other systems: in-app toast only.
+- Sounds: `plugin/assets/`, mp3 128 kbit, installed with the plugin. Windows, macOS, Linux: system notification + sound (Linux: `notify-send` and any of ffplay, mpv, pw-play, paplay).
 - **ctrl+q cycles model, ctrl+e cycles effort** (console): on first start the mod adds these keys to `~/.claude/keybindings.json` (a backup goes to `~/.claude/.backups/`; keys you already use and any binding you already have for these actions are left alone; done once, so removing them sticks). the model ◀/▶ carry the engine actions `pane:previous` / `pane:next`, the effort ◀/▶ carry `chat:decreaseEffort` / `chat:increaseEffort`, so the keys live in `~/.claude/keybindings.json` (Global block): `ctrl+q` and `ctrl+e`, plus `alt+m` / `alt+shift+m` and `alt+e` / `alt+shift+e` (Alt keys work only with a Latin keyboard layout; Ctrl keys work on any layout). The engine takes `pane:*` over only while 2+ panes are open. Each block shows the key you bound (`alt+m змінити`); no binding, no hint. Ctrl+M is not possible: the terminal sends it as Enter.
 - **Context:** a new session shows none until its first reply; a session picked with `/resume` shows its size at once. After a compact the counter shows `≈` and the local estimate `/context` uses, until the next reply.
 - **Window fit** (console): a window too small for the pane (under 144 columns while the pane waits, or under 40 rows) is grown to 144×40; never shrunk. Windows Terminal (single-tab window), classic console, macOS/Linux terminals that take the standard resize request.
