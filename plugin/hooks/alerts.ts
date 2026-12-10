@@ -22,23 +22,29 @@ export const ALERT_PS =
   `[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($x))};` +
   `if($env:PB_SOUND){Start-Sleep -Seconds 5}else{Start-Sleep -Seconds 1}`
 
-// $1 sound file, $2 volume in %, $3 title, $4 body; an empty one is skipped — 2026-12-09
+// $1 sound, $2 volume in %, $3 the same as 0.40, $4 title, $5 body, $6 icon, $7 desktop link; an empty one is skipped — 2026-12-11
 export const ALERT_SH = `has() { command -v "$1" >/dev/null 2>&1; }
-part=$(awk "BEGIN{print $2/100}")
-if [ -n "$3" ]; then
-  if has osascript; then osascript -e 'on run a' -e 'display notification (item 2 of a) with title (item 1 of a)' -e 'end run' "$3" "$4"
-  elif has notify-send; then notify-send "$3" "$4"; fi
-fi >/dev/null 2>&1
+show() {
+  if has terminal-notifier; then
+    if [ -n "$7" ]; then terminal-notifier -title "$4" -message "$5" -open "$7"
+    else terminal-notifier -title "$4" -message "$5" -activate "\${__CFBundleIdentifier:-com.apple.Terminal}"; fi
+  elif has osascript; then osascript -e 'on run a' -e 'display notification (item 2 of a) with title (item 1 of a)' -e 'end run' "$4" "$5"
+  elif has notify-send; then
+    if [ -n "$WINDOWID" ] && has setsid && { has wmctrl || has xdotool; } && notify-send --help | grep -q -e --action; then
+      setsid -f sh -c '[ "$(timeout 600 notify-send -a ClauDiscobombulating -i "$3" -A default=Open "$1" "$2")" = default ] && { wmctrl -ia "$WINDOWID" || xdotool windowactivate "$WINDOWID"; }' sh "$4" "$5" "$6"
+    else notify-send -a ClauDiscobombulating -i "$6" "$4" "$5"; fi
+  fi
+}
+[ -n "$5" ] && show "$@" >/dev/null 2>&1
 [ -n "$1" ] || exit 0
 play() {
-  has afplay && afplay -v "$part" "$1" && return
-  has ffplay && ffplay -nodisp -autoexit -loglevel quiet -volume "$vol" "$1" && return
-  has mpv && mpv --no-video --really-quiet --volume="$vol" "$1" && return
-  has pw-play && pw-play --volume="$part" "$1" && return
-  has paplay && paplay --volume=$((vol * 65536 / 100)) "$1"
+  has afplay && afplay -v "$3" "$1" && return
+  has ffplay && ffplay -nodisp -autoexit -loglevel quiet -volume "$2" "$1" && return
+  has mpv && mpv --no-video --really-quiet --volume="$2" "$1" && return
+  has pw-play && LC_ALL=C pw-play --volume="$3" "$1" && return
+  has paplay && paplay --volume=$(($2 * 65536 / 100)) "$1"
 }
-vol=$2
-play "$1" >/dev/null 2>&1`
+play "$@" >/dev/null 2>&1`
 
 const ENTITIES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&apos;' }
 export const xml = (s: string) => s.replace(/[\x00-\x1f]/g, ' ').replace(/[&<>"']/g, c => ENTITIES[c] ?? c)
@@ -78,17 +84,18 @@ export function guessKind(answer: string, pending: number): TurnKind {
   return /\?["»)\s]*$/.test(textLines(answer).pop() ?? '') ? 'question' : 'final'
 }
 
+// asked to say false when unsure, Haiku never once said true — 2026-12-11
 export const JUDGE_PROMPT = `Pause the work. For this one reply you are a gate: call no tools, continue nothing.
 
-May this session be compacted right now, its full history replaced by a short summary?
+You have just given your final answer. Is the work the user asked for finished? If it is, the history above is replaced by a summary of it, and the user goes on from there.
 
-Answer true only if every point holds:
-- the user's latest request, and every earlier one still in force, is completely done and its result was reported;
-- nothing is running, queued, promised, half-done, failing or left unverified;
-- no question to the user is open and no plan or to-do item is left;
-- the next message will most likely start something new, so the exact details of this history (file contents, errors, decisions still being iterated on) would not be missed.
+Answer false only if you can point at one of these:
+- a part of the user's latest request, or of an earlier one still in force, that was not done, or failed, and that they did not agree to leave;
+- a command, a build, a subagent or a timer that still runs and whose result you are to report;
+- a question or a choice you put to the user and cannot go on without;
+- steps left in a plan or a to-do list you are working through, or a next step the user has already asked for.
 
-If any point fails, or you are not sure, answer false: a compaction at the wrong moment hurts the work, a missed one costs little.
+Otherwise answer true. These are no reason for false: an optional offer, a small flaw your answer admits, a check that could still be made, an idea the user put off for later, files left uncommitted, the thought that some detail may be needed again. The summary keeps what matters.
 
 Reply with exactly one word: true or false.`
 

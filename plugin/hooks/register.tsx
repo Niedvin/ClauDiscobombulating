@@ -175,6 +175,7 @@ const UK = {
   setUpdateNotify: 'Сповіщення про версії',
   setSilentUpdate: 'Тихе оновлення',
   smartCompact: 'Задача закінчена: smart compact',
+  smartNotYet: 'Smart: задача ще не закінчена, без compact',
   ringDone: 'Готово',
   ringQuestion: 'Є питання',
   ringError: 'Помилка',
@@ -251,6 +252,7 @@ const EN: typeof UK = {
   setUpdateNotify: 'Version notifications',
   setSilentUpdate: 'Silent update',
   smartCompact: 'Task finished: smart compact',
+  smartNotYet: 'Smart: task not finished yet, no compact',
   ringDone: 'Done',
   ringQuestion: 'Question',
   ringError: 'Error',
@@ -993,7 +995,9 @@ async function sendAlert($: EngineInterface, kind: Kind, volume: number, body: s
         PB_LINK: body ? xml(await clickLink($)) : '',
       }
     : {}
-  const argv = isWin ? ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ALERT_PS] : ['sh', '-c', ALERT_SH, 'sh', file, String(volume), title, body]
+  const argv = isWin
+    ? ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ALERT_PS]
+    : ['sh', '-c', ALERT_SH, 'sh', file, String(volume), String(volume / 100), title, body, assetPath($, 'icon.png'), body ? await clickLink($) : '']
   const r = await $.process.run(argv, { env, timeoutMs: 20000 }).catch(err => note($, `alert failed ${String(err)}`))
   if (r?.exitCode) await note($, `alert exit ${r.exitCode} ${r.stderr.trim().slice(0, 200)}`)
 }
@@ -1040,10 +1044,19 @@ async function isSmartDue($: EngineInterface) {
 async function smartCompact($: EngineInterface, seq: number) {
   const at = await $.clock.now()
   await update($, smartAt, () => at)
-  const r = await $.model.complete({ from: {}, model: 'haiku', effort: 'medium', prompt: JUDGE_PROMPT, timeoutMs: 300000 }).catch(err => String(err))
+  const ask = () => $.model.complete({ from: {}, model: 'haiku', effort: 'medium', prompt: JUDGE_PROMPT, timeoutMs: 300000 }).catch(err => String(err))
+  let r = await ask()
+  if (typeof r !== 'string' && !r.isAnswered && r.reason === 'empty-reply') r = await ask()
   const said = typeof r === 'string' ? r : r.isAnswered ? r.text : r.reason
   await note($, `smart judge → ${said.trim().slice(0, 60)}`)
-  if (typeof r === 'string' || !r.isAnswered || !isTrue(r.text)) return
+  if (typeof r === 'string' || !r.isAnswered) {
+    await update($, smartAt, () => 0)
+    return
+  }
+  if (!isTrue(r.text)) {
+    if (seq === turnSeq && !isBusy) $.ui.toast(tr.smartNotYet)
+    return
+  }
   if (seq !== turnSeq || isBusy || isCompacting || isCompactRun || !prefsCache.smart) return
   // a draft in the prompt box is the next task on its way: it would wait out the compact — 2026-12-09
   const draftText = await $.prompt.read().then(b => b.text).catch(() => '')
