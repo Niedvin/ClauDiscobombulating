@@ -27,7 +27,7 @@ copy_part() {
   [ -s "$to.tmp" ] || { rm -f "$to.tmp"; echo "$from is empty" >&2; exit 1; }
   mv -f "$to.tmp" "$to"
 }
-trap 'rm -f "$OC_DIR"/*.tmp "$PI_EXT_DIR"/*.tmp "$SETTINGS.tmp" 2>/dev/null || true' EXIT
+trap 'rm -f "$OC_DIR"/*.tmp "$OC_DIR"/assets/*.tmp "$PI_EXT_DIR"/*.tmp "$SETTINGS.tmp" 2>/dev/null || true' EXIT
 
 # where the installed marketplace points: "github:owner/repo", "directory:/path", or empty — 2026-11-05
 market_source() {
@@ -45,8 +45,10 @@ print("" if not m else m[0].get("source","")+":"+(m[0].get("repo") or m[0].get("
 }
 
 install_opencode() {
-  mkdir -p "$OC_DIR"
+  mkdir -p "$OC_DIR/assets"
   copy_part plugin/hooks/dance.ts "$OC_DIR/dance.ts"
+  copy_part plugin/hooks/alerts.ts "$OC_DIR/alerts.ts"
+  for f in cache-alert.mp3 icon.png focus.cs; do copy_part "plugin/assets/$f" "$OC_DIR/assets/$f"; done
   copy_part opencode/tui.tsx "$OC_DIR/tui.tsx"
   copy_part plugin/.claude-plugin/plugin.json "$OC_DIR/plugin.json"
 }
