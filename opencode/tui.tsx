@@ -3,7 +3,7 @@ import type { Renderable } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, For, Index, onCleanup, onMount, Show } from "solid-js"
 import { spawn } from "node:child_process"
-import { existsSync, readdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath, pathToFileURL } from "node:url"
 
@@ -54,6 +54,16 @@ const WIDEN_MAX = 200
 const WIDEN_TRIES = 5
 const WIDEN_EVERY_MS = 3000
 const SEEN_FRESH_MS = 4000
+// same title and timings as the Claude Code side — 2026-12-11
+const ALERT_TITLE = "ClauDiscobombulating Notification"
+const RING_GAP_MS = 2000
+const VOLUME_STEP = 10
+const SMART_GAP_MS = 15 * 60000
+const SMART_STEP = 50000
+const KIND_TIMEOUT_MS = 12000
+const ASK_DELAY_MS = 1000
+const INTRO = "3.5"
+const INTRO_WAIT_MS = 3000
 
 const UK = {
   defaultText: "продовжуй",
@@ -85,8 +95,29 @@ const UK = {
   upToDate: (v: string) => `v${v} — остання версія`,
   checkFailed: "Не вдалося перевірити версію",
   settings: "Налаштування",
+  setSmart: "Smart autocompact",
+  setSmartFrom: "Smart: від",
+  grpAlerts: "Сповіщення",
+  setDone: "Готово",
+  setQuestion: "Питання",
+  setError: "Помилка",
+  setLimit: "Ліміт",
+  setAllVol: "Гучність усіх",
+  grpUpdate: "Оновлення",
   setUpdateNotify: "Сповіщення про версії",
   setSilentUpdate: "Тихе оновлення",
+  smartCompact: "Задача закінчена: smart compact",
+  smartNotYet: "Smart: задача ще не закінчена, без compact",
+  ringDone: "Готово",
+  ringQuestion: "Є питання",
+  ringError: "Помилка",
+  ringLimit: "Ліміт закінчився",
+  introYes: "Увімкнути",
+  introNo: "Ні",
+  introSmart:
+    "Коли контекст сесії більший за 400k токенів, після фінальної відповіді (не частіше ніж раз на 15 хв) модель сесії перечитує всю сесію і вирішує, чи задача справді закінчена. Якщо так — сама робить compact. Якщо щось недороблено або деталі ще потрібні — нічого не чіпає. Вибір завжди можна змінити в налаштуваннях (⚙). Увімкнути Smart autocompact?",
+  introBell:
+    "Сповіщення зі звуком, коли агент закінчив роботу, чекає твоєї відповіді, впав з помилкою або вперся в ліміт. Поки він чекає субагентів чи фонові задачі — тиша. Види сповіщень і гучність (зараз 40%) завжди можна змінити в налаштуваннях (⚙). Увімкнути сповіщення?",
   back: "← назад",
   on: "увімк",
   off: "вимк",
@@ -122,8 +153,29 @@ const EN: typeof UK = {
   upToDate: v => `v${v} is the latest`,
   checkFailed: "Could not check the version",
   settings: "Settings",
+  setSmart: "Smart autocompact",
+  setSmartFrom: "Smart from",
+  grpAlerts: "Notifications",
+  setDone: "Done",
+  setQuestion: "Question",
+  setError: "Error",
+  setLimit: "Limit",
+  setAllVol: "All volumes",
+  grpUpdate: "Updates",
   setUpdateNotify: "Version notifications",
   setSilentUpdate: "Silent update",
+  smartCompact: "Task finished: smart compact",
+  smartNotYet: "Smart: the task is not finished, no compact",
+  ringDone: "Done",
+  ringQuestion: "Question",
+  ringError: "Error",
+  ringLimit: "Limit reached",
+  introYes: "Turn on",
+  introNo: "No",
+  introSmart:
+    "Once the session context is over 400k tokens, after a final answer (at most once in 15 min) the session's model reads the whole session and decides whether the task is really finished. If yes, it compacts on its own. If something is unfinished or the details are still needed, it touches nothing. You can always change this in the settings (⚙). Turn on Smart autocompact?",
+  introBell:
+    "Notifications with sound when the agent has finished, waits for your answer, failed with an error or hit the limit. While it waits for subagents or background tasks it stays silent. The kinds and the volume (40% now) can always be changed in the settings (⚙). Turn on notifications?",
   back: "← back",
   on: "on",
   off: "off",
@@ -264,6 +316,50 @@ function nextAt(h: number, m: number, now: number) {
   return d.getTime()
 }
 
+type RingKind = "done" | "question" | "error" | "limit"
+type TurnKind = "final" | "question" | "waiting"
+// plugin/hooks/alerts.ts copied beside this file: one copy of the prompts for both sides — 2026-12-11
+type Alerts = {
+  JUDGE_PROMPT: string
+  kindPrompt(answer: string, pending: readonly string[]): string
+  parseKind(text: string): TurnKind | undefined
+  guessKind(answer: string, pending: number): TurnKind
+  isTrue(text: string): boolean
+  isLimit(failure: string, answer: string): boolean
+  ALERT_PS: string
+  ALERT_SH: string
+  xml(s: string): string
+}
+// limit: null follows error, as on the Claude Code side — 2026-12-11
+const PREF_DEFAULTS = {
+  updateNotify: true,
+  silentUpdate: false,
+  smart: false,
+  smartFrom: 400000,
+  done: false,
+  doneVol: 40,
+  question: false,
+  questionVol: 40,
+  error: false,
+  errorVol: 40,
+  limit: null as boolean | null,
+  limitVol: 40,
+  intro: "",
+}
+type Prefs = typeof PREF_DEFAULTS
+type VolumeKey = "doneVol" | "questionVol" | "errorVol" | "limitVol"
+const VOLUMES: VolumeKey[] = ["doneVol", "questionVol", "errorVol", "limitVol"]
+// plugin/assets beside this file: opencode's own attention sound is off unless its config turns it on — 2026-12-11
+const ASSETS = ["cache-alert.mp3", "done.mp3", "question.mp3", "error.mp3", "limit.mp3", "icon.png", "focus.cs"]
+const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v))
+const kTok = (n: number) => (n >= 1e6 ? `${+(n / 1e6).toFixed(2)}M` : `${Math.round(n / 1000)}k`)
+const sleep = (ms: number) => new Promise<void>(r => setTimeout(r, ms))
+function withTimeout<T>(p: Promise<T>, ms: number) {
+  return Promise.race([p, sleep(ms).then(() => undefined)])
+}
+const contextTokens = (t: { input: number; output: number; cache: { read: number; write: number } } | undefined) =>
+  t ? t.input + t.output + t.cache.read + t.cache.write : 0
+
 function setup(context: Ctx) {
   const { theme, ui, data, client, keymap } = context
   const here = path.dirname(fileURLToPath(import.meta.url))
@@ -275,9 +371,12 @@ function setup(context: Ctx) {
   const [mem, setMem] = context.storage.memory("state", {
     initial: { timer: { at: 0, text: "", sessionID: "" }, draft: { h: 0, m: 0, isSet: false }, latest: "", dir: "" },
   })
-  const [prefs, setPrefs] = context.storage.store("prefs", { initial: { updateNotify: true, silentUpdate: false } })
+  const [prefs, setPrefs] = context.storage.store("prefs", { initial: PREF_DEFAULTS })
+  // a store written by an older version lacks the newer keys — 2026-12-11
+  const pref = <K extends keyof Prefs>(k: K): Prefs[K] => (prefs[k] ?? PREF_DEFAULTS[k]) as Prefs[K]
+  const ringOn = (kind: RingKind) => (kind === "limit" ? (prefs.limit ?? pref("error")) : pref(kind))
   const [showSettings, setShowSettings] = createSignal(false)
-  const hasUpdate = () => !!mem.latest && newerThan(mem.latest, version) && prefs.updateNotify && !prefs.silentUpdate
+  const hasUpdate = () => !!mem.latest && newerThan(mem.latest, version) && pref("updateNotify") && !pref("silentUpdate")
 
   let version = "?"
   let repo = "Niedvin/ClauDiscobombulating"
@@ -470,15 +569,26 @@ function setup(context: Ctx) {
   async function selfUpdate(quiet = false) {
     const v = mem.latest
     try {
-      const [code, manifest, scene] = await Promise.all([fromMain("opencode/tui.tsx"), fromMain("plugin/.claude-plugin/plugin.json"), fromMain("plugin/hooks/dance.ts")])
+      const [code, manifest, scene, prompts, ...media] = await Promise.all([
+        fromMain("opencode/tui.tsx"),
+        fromMain("plugin/.claude-plugin/plugin.json"),
+        fromMain("plugin/hooks/dance.ts"),
+        fromMain("plugin/hooks/alerts.ts"),
+        ...ASSETS.map(name => fromMain(`plugin/assets/${name}`)),
+      ])
       if (!code.ok || !manifest.ok) throw new Error(`HTTP ${code.status}/${manifest.status}`)
       const src = await code.text()
       const json = await manifest.text()
       const dance = scene.ok ? await scene.text() : ""
+      const alerts = prompts.ok ? await prompts.text() : ""
       if (src.length < 1000 || !src.includes("Plugin.define") || JSON.parse(json).version !== v) throw new Error("bad download")
       // tui.tsx last: its write is what hot-reloads, and the reload must read the new plugin.json — 2026-11-05
-      const files: [string, string][] = [["plugin.json", json], ["tui.tsx", src]]
+      const files: [string, string | Uint8Array][] = [["plugin.json", json], ["tui.tsx", src]]
       if (dance.includes("danceCells")) files.unshift(["dance.ts", dance])
+      if (alerts.includes("JUDGE_PROMPT")) files.unshift(["alerts.ts", alerts])
+      // a sound not on main yet answers 404 and is simply skipped — 2026-12-11
+      for (const [i, r] of media.entries()) if (r.ok) files.unshift([path.join("assets", ASSETS[i]!), new Uint8Array(await r.arrayBuffer())])
+      mkdirSync(path.join(here, "assets"), { recursive: true })
       for (const [name, body] of files) {
         const target = path.join(here, name)
         writeFileSync(`${target}.tmp`, body)
@@ -501,7 +611,7 @@ function setup(context: Ctx) {
     if (typeof v !== "string" || !newerThan(v, version)) return ""
     setMem(s => void (s.latest = v))
     // silent update wins over the notice, once per found version — 2026-11-05
-    if (prefs.silentUpdate && silentFor !== v) {
+    if (pref("silentUpdate") && silentFor !== v) {
       silentFor = v
       void selfUpdate(true)
     }
@@ -590,6 +700,232 @@ function setup(context: Ctx) {
     return out
   }
 
+  // the mtime in the URL: a reloaded tui.tsx must not get the module cached before an update — 2026-12-11
+  let alerts: Alerts | undefined
+  // a 3.5.1 self-update brought only tui.tsx: the helper files it lacks come from main once — 2026-12-11
+  async function fetchMissing() {
+    const want: [string, string][] = [
+      ["alerts.ts", "plugin/hooks/alerts.ts"],
+      ...ASSETS.filter(n => !/^(?:done|question|error|limit)\.mp3$/.test(n)).map((n): [string, string] => [path.join("assets", n), `plugin/assets/${n}`]),
+    ]
+    for (const [name, from] of want) {
+      const target = path.join(here, name)
+      if (existsSync(target)) continue
+      const r = await fromMain(from)
+      if (!r.ok) continue
+      mkdirSync(path.dirname(target), { recursive: true })
+      writeFileSync(`${target}.tmp`, new Uint8Array(await r.arrayBuffer()))
+      renameSync(`${target}.tmp`, target)
+    }
+  }
+  void fetchMissing()
+    .catch(() => undefined)
+    .then(() => {
+      const file = path.join(here, "alerts.ts")
+      return import(`${pathToFileURL(file).href}?t=${statSync(file).mtimeMs}`)
+    })
+    .then(m => (alerts = m as Alerts))
+    .catch(() => undefined)
+
+  let rungAt = 0
+  let previewTimer: ReturnType<typeof setTimeout> | undefined
+  const assets = path.join(here, "assets")
+  // a kind without its own file yet borrows the cache alert's sound, as on the Claude Code side — 2026-12-11
+  function soundFile(kind: RingKind) {
+    const own = path.join(assets, `${kind}.mp3`)
+    const shared = path.join(assets, "cache-alert.mp3")
+    return existsSync(own) ? own : existsSync(shared) ? shared : ""
+  }
+  // an empty message = the sound alone — 2026-12-11
+  function chime(kind: RingKind, volume: number, message: string) {
+    const a = alerts
+    const file = volume > 0 ? soundFile(kind) : ""
+    if (!a || (!file && !message)) {
+      if (message) ui.toast.show({ message, variant: kind === "done" ? "success" : kind === "question" ? "info" : "error" })
+      return
+    }
+    const title = message ? ALERT_TITLE : ""
+    const icon = path.join(assets, "icon.png")
+    const isWin = process.platform === "win32"
+    const argv = isWin
+      ? ["powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", a.ALERT_PS]
+      : ["sh", "-c", a.ALERT_SH, "sh", file, String(volume), String(volume / 100), title, message, icon, ""]
+    // the toast's click: focus.exe finds this process's console tab, the same as for claude — 2026-12-11
+    const env = isWin
+      ? {
+          ...process.env,
+          PB_SOUND: file ? encodeURI(`file:///${file.replace(/\\/g, "/")}`) : "",
+          PB_VOLUME: String(volume / 100),
+          PB_TITLE: title,
+          PB_BODY: a.xml(message),
+          PB_ICON: icon,
+          PB_FOCUS: path.join(assets, "focus.cs"),
+          PB_EXE: path.join(assets, "ClauDiscobombulating-focus.exe"),
+          PB_LINK: "",
+        }
+      : process.env
+    try {
+      const p = spawn(argv[0]!, argv.slice(1), { env, windowsHide: true, stdio: "ignore" })
+      const kill = setTimeout(() => p.kill(), 20000)
+      p.on("error", () => clearTimeout(kill))
+      p.on("close", () => clearTimeout(kill))
+    } catch {}
+  }
+  function ring(kind: RingKind) {
+    if (!ringOn(kind)) return
+    const t = Date.now()
+    if (t - rungAt < RING_GAP_MS) return
+    rungAt = t
+    const text = { done: tr().ringDone, question: tr().ringQuestion, error: tr().ringError, limit: tr().ringLimit }[kind]
+    chime(kind, pref(`${kind}Vol`), text)
+  }
+  function nudgeVolume(keys: VolumeKey[], kind: RingKind, dir: number) {
+    const volume = clamp(Math.max(...keys.map(k => pref(k))) + dir * VOLUME_STEP, 0, 100)
+    void setPrefs(d => {
+      for (const k of keys) d[k] = volume
+    })
+    if (previewTimer) clearTimeout(previewTimer)
+    previewTimer = setTimeout(() => chime(kind, volume, ""), 400)
+  }
+  function nudgeSmartFrom(dir: number) {
+    const v = clamp((Math.round(pref("smartFrom") / SMART_STEP) + dir) * SMART_STEP, SMART_STEP, 950000)
+    void setPrefs(d => void (d.smartFrom = v))
+  }
+
+  // sessions this TUI shows: the open one and its tabs; another TUI on the same server rings for its own — 2026-12-11
+  function isMine(sessionID: string) {
+    const root = data.session.root(sessionID)
+    const r = ui.router.current()
+    if (r.type === "session" && data.session.root(r.sessionID) === root) return true
+    try {
+      return ui.tabs.enabled() && ui.tabs.list().some(x => x.sessionID === root)
+    } catch {
+      return false
+    }
+  }
+
+  const turnSeq = new Map<string, number>()
+  // a compaction is an execution too: its end is no answer, and smart compact would ring done twice — 2026-12-11
+  const compacting = new Set<string>()
+  const smartAt = new Map<string, number>()
+  const bump = (sessionID: string) => turnSeq.set(sessionID, (turnSeq.get(sessionID) ?? 0) + 1).get(sessionID)!
+
+  async function lastAnswer(sessionID: string) {
+    const find = () => data.session.message.list(sessionID).findLast(m => m.type === "assistant")
+    let m = find()
+    if (!m) {
+      await data.session.message.sync(sessionID).catch(() => undefined)
+      m = find()
+    }
+    return m?.type === "assistant" ? m : undefined
+  }
+
+  async function turnKind(sessionID: string, answer: string, model?: { id: string; providerID: string; variant?: string }): Promise<TurnKind> {
+    if (!answer.trim()) return "waiting"
+    const kids = data.session.list().filter(s => s.id !== sessionID && data.session.root(s.id) === sessionID && data.session.status(s.id) === "running")
+    const jobs = data.job.list(sessionID)
+    if (kids.length || jobs.some(j => j.kind !== "shell")) return "waiting"
+    const running = jobs.map(j => (j.kind === "shell" ? j.command : (j.title ?? j.kind)))
+    if (!alerts) return /\?["»)\s]*$/.test(answer.trim()) ? "question" : "final"
+    const prompt = alerts.kindPrompt(answer, running)
+    // no model = opencode's small model; a setup with none answers "no supported model", so the session's own — 2026-12-11
+    const r =
+      (await withTimeout(client.experimental.generate.text({ prompt }), KIND_TIMEOUT_MS).catch(() => undefined)) ??
+      (model ? await withTimeout(client.experimental.generate.text({ prompt, model }), KIND_TIMEOUT_MS).catch(() => undefined) : undefined)
+    return (r ? alerts.parseKind(r.text) : undefined) ?? alerts.guessKind(answer, running.length)
+  }
+
+  async function smartCompact(sessionID: string, seq: number) {
+    const judge = alerts
+    if (!judge) return
+    smartAt.set(sessionID, Date.now())
+    const ask = () => client.session.generate({ sessionID, prompt: judge.JUDGE_PROMPT }).then(r => r.text, () => undefined)
+    let said = await ask()
+    if (said !== undefined && !said.trim()) said = await ask()
+    // an empty or failed check does not cost the 15 minutes — 2026-12-11
+    if (!said?.trim()) return void smartAt.set(sessionID, 0)
+    const isSame = () => turnSeq.get(sessionID) === seq && data.session.status(sessionID) !== "running"
+    if (!judge.isTrue(said)) {
+      if (isSame()) ui.toast.show({ message: tr().smartNotYet, variant: "info" })
+      return
+    }
+    if (!isSame() || !pref("smart")) return
+    ui.toast.show({ message: tr().smartCompact, variant: "info" })
+    await client.session.compact({ sessionID }).catch(() => undefined)
+  }
+
+  async function afterTurn(sessionID: string) {
+    if (compacting.has(sessionID) || data.session.root(sessionID) !== sessionID || !isMine(sessionID)) return
+    const seq = turnSeq.get(sessionID) ?? 0
+    const m = await lastAnswer(sessionID)
+    const isSmart =
+      pref("smart") && !!alerts && contextTokens(m?.tokens) >= pref("smartFrom") && Date.now() - (smartAt.get(sessionID) ?? 0) >= SMART_GAP_MS
+    if (!isSmart && !ringOn("done") && !ringOn("question")) return
+    const answer = m?.content.flatMap(c => (c.type === "text" ? [c.text] : [])).join("\n") ?? ""
+    const kind = await turnKind(sessionID, answer, m?.model)
+    await sleep(300)
+    if (turnSeq.get(sessionID) !== seq || data.session.status(sessionID) === "running" || kind === "waiting") return
+    if (kind === "question") return ring("question")
+    ring("done")
+    if (isSmart) await smartCompact(sessionID, seq)
+  }
+
+  function afterFail(sessionID: string, error: { type: string; message: string; status?: number }) {
+    if (data.session.root(sessionID) !== sessionID || !isMine(sessionID)) return
+    const isLimit = error.status === 429 || /rate.?limit|quota|billing|credit/i.test(error.type) || (alerts?.isLimit("", error.message) ?? false)
+    ring(isLimit ? "limit" : "error")
+  }
+
+  // a question the person answers at once (or a rule approves) rings nothing — 2026-12-11
+  function askLater(sessionID: string, isOpen: () => boolean | undefined) {
+    if (!isMine(sessionID)) return
+    setTimeout(() => {
+      if (isOpen() !== false) ring("question")
+    }, ASK_DELAY_MS)
+  }
+
+  const unsubscribe = [
+    data.on("session.execution.started", e => {
+      compacting.delete(e.data.sessionID)
+      bump(e.data.sessionID)
+    }),
+    data.on("session.compaction.started", e => void compacting.add(e.data.sessionID)),
+    data.on("session.execution.succeeded", e => void afterTurn(e.data.sessionID).catch(() => undefined)),
+    data.on("session.execution.failed", e => afterFail(e.data.sessionID, e.data.error)),
+    data.on("permission.asked", e =>
+      askLater(e.data.sessionID, () => data.session.permission.list(e.data.sessionID)?.some(x => x.id === e.data.id)),
+    ),
+    data.on("form.created", e => askLater(e.data.form.sessionID, () => data.session.form.list(e.data.form.sessionID)?.some(x => x.id === e.data.form.id))),
+  ]
+
+  // once per install: two questions, as on the Claude Code side — 2026-12-11
+  let introAfter = Date.now() + INTRO_WAIT_MS
+  let isAsking = false
+  async function maybeIntro(t: number) {
+    if (isAsking || t < introAfter || pref("intro") === INTRO) return
+    const r = ui.router.current()
+    if (r.type !== "session" && r.type !== "home") return
+    if (r.type === "session" && data.session.status(r.sessionID) === "running") return
+    isAsking = true
+    // claimed first: a second TUI open on the same store must not ask too — 2026-12-11
+    await setPrefs(d => void (d.intro = INTRO))
+    try {
+      const label = { confirm: tr().introYes, cancel: tr().introNo }
+      const smart = await ui.dialog.confirm({ title: "Smart autocompact", message: tr().introSmart, label })
+      await setPrefs(d => void (d.smart = smart === true))
+      const bell = await ui.dialog.confirm({ title: tr().grpAlerts, message: tr().introBell, label })
+      const on = bell === true
+      await setPrefs(d => {
+        d.done = on
+        d.question = on
+        d.error = on
+        d.limit = on
+      })
+    } finally {
+      isAsking = false
+    }
+  }
+
   let polled = 0
   let seenAt = Date.now()
   let triedAt = 0
@@ -605,6 +941,7 @@ function setup(context: Ctx) {
       polled = t
       void pollUsage()
     }
+    void maybeIntro(t).catch(() => undefined)
     const timer = mem.timer
     if (timer.at && t >= timer.at) {
       setMem(s => {
@@ -1048,29 +1385,90 @@ function setup(context: Ctx) {
     )
   }
 
+  // groups as on the Claude Code pane, minus what opencode has no use for (99% compact, cache miss) — 2026-12-11
   function Settings() {
-    const row = (label: () => string, value: () => boolean, flip: () => void) => {
+    type Row = { id: string; label: () => string; on?: () => boolean; flip?: () => void; value?: () => string; nudge?: (dir: number) => void }
+    const flip = (id: "smart" | "updateNotify" | "silentUpdate", label: () => string): Row => ({
+      id,
+      label,
+      on: () => pref(id),
+      flip: () => void setPrefs(d => void (d[id] = !pref(id))),
+    })
+    const bell = (kind: RingKind, label: () => string): Row => ({
+      id: kind,
+      label,
+      on: () => ringOn(kind),
+      flip: () => void setPrefs(d => void (d[kind] = !ringOn(kind))),
+      value: () => `${pref(`${kind}Vol`)}%`,
+      nudge: dir => nudgeVolume([`${kind}Vol`], kind, dir),
+    })
+    const groups: { id: string; title: () => string; rows: Row[] }[] = [
+      {
+        id: "compact",
+        title: () => "Compact",
+        rows: [flip("smart", () => tr().setSmart), { id: "smartFrom", label: () => tr().setSmartFrom, value: () => kTok(pref("smartFrom")), nudge: nudgeSmartFrom }],
+      },
+      {
+        id: "alerts",
+        title: () => tr().grpAlerts,
+        rows: [
+          bell("done", () => tr().setDone),
+          bell("question", () => tr().setQuestion),
+          bell("error", () => tr().setError),
+          bell("limit", () => tr().setLimit),
+          {
+            id: "allVol",
+            label: () => tr().setAllVol,
+            value: () => (VOLUMES.every(k => pref(k) === pref("doneVol")) ? `${pref("doneVol")}%` : "≠"),
+            nudge: dir => nudgeVolume(VOLUMES, "done", dir),
+          },
+        ],
+      },
+      { id: "update", title: () => tr().grpUpdate, rows: [flip("updateNotify", () => tr().setUpdateNotify), flip("silentUpdate", () => tr().setSilentUpdate)] },
+    ]
+    // label + state are one bar that flips; ◀ ▶ and the wheel move the number — 2026-12-11
+    const SettingRow = (p: { row: Row }) => {
       const [lit, setLit] = createSignal(false)
+      const hue = () => (p.row.on?.() ? GREEN : theme.text.muted)
       return (
-        <box
-          flexDirection="row"
-          justifyContent="space-between"
-          paddingX={1}
-          backgroundColor={lit() ? (value() ? GREEN : theme.text.muted) : undefined}
-          onMouseUp={flip}
-          onMouseOver={() => setLit(true)}
-          onMouseOut={() => setLit(false)}
-        >
-          <text fg={lit() ? INVERSE_FG : value() ? GREEN : theme.text.muted}>{label()}</text>
-          <text fg={lit() ? INVERSE_FG : value() ? GREEN : theme.text.muted}>{value() ? `● ${tr().on}` : `○ ${tr().off}`}</text>
+        <box flexDirection="row" onMouseScroll={e => p.row.nudge && wheel(e, p.row.nudge)}>
+          <box
+            flexDirection="row"
+            flexGrow={1}
+            justifyContent="space-between"
+            paddingLeft={1}
+            paddingRight={p.row.nudge ? 0 : 1}
+            backgroundColor={lit() && p.row.flip ? hue() : undefined}
+            onMouseUp={() => p.row.flip?.()}
+            onMouseOver={() => setLit(true)}
+            onMouseOut={() => setLit(false)}
+          >
+            <text fg={lit() && p.row.flip ? INVERSE_FG : p.row.flip ? hue() : theme.text.base}>{p.row.label()}</text>
+            <Show when={p.row.on}>
+              <text fg={lit() ? INVERSE_FG : hue()}>{p.row.on?.() ? `● ${tr().on}` : `○ ${tr().off}`}</text>
+            </Show>
+          </box>
+          <Show when={p.row.nudge}>
+            <box flexDirection="row" paddingLeft={1} paddingRight={1}>
+              <Click label="◀" fg={theme.text.muted} onClick={() => p.row.nudge?.(-1)} />
+              <text fg={theme.text.base}>{p.row.value?.().padStart(5, " ") ?? ""}</text>
+              <text>{" "}</text>
+              <Click label="▶" fg={theme.text.muted} onClick={() => p.row.nudge?.(1)} />
+            </box>
+          </Show>
         </box>
       )
     }
     const [backLit, setBackLit] = createSignal(false)
     return (
-      <box border borderStyle="rounded" borderColor={theme.border.base} title={` ${tr().settings} `} titleColor={theme.text.muted}>
-        {row(() => tr().setUpdateNotify, () => prefs.updateNotify, () => void setPrefs(d => void (d.updateNotify = !d.updateNotify)))}
-        {row(() => tr().setSilentUpdate, () => prefs.silentUpdate, () => void setPrefs(d => void (d.silentUpdate = !d.silentUpdate)))}
+      <box gap={1}>
+        <For each={groups}>
+          {g => (
+            <box border borderStyle="rounded" borderColor={theme.border.base} title={` ${g.title()} `} titleColor={theme.text.muted}>
+              <For each={g.rows}>{row => <SettingRow row={row} />}</For>
+            </box>
+          )}
+        </For>
         <box
           paddingX={1}
           backgroundColor={backLit() ? theme.text.muted : undefined}
@@ -1386,6 +1784,8 @@ function setup(context: Ctx) {
   ]
   return () => {
     clearInterval(every)
+    if (previewTimer) clearTimeout(previewTimer)
+    for (const off of unsubscribe) off()
     if (danceTimer) clearInterval(danceTimer)
     for (const release of releases) release()
   }
