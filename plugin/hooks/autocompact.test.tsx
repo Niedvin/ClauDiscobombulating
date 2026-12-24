@@ -2,11 +2,11 @@ import { expect, mock, test } from 'claude-code/testing'
 
 const PANE = { title: 't', isFocused: false, bodyColumns: 38, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } as const
 
-async function setup($: any, on: any, busy: boolean, startPct = 96) {
+async function setup($: any, on: any, busy: boolean, startPct = 96, tokens?: number) {
   const ran: string[] = []
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('settings.read', () => ({ value: { effortLevel: 'high' } }))
-  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1 }, rateLimits: [{ kind: 'five_hour', percentUsed: startPct }] } }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1000000, tokens: tokens ?? 300000 }, rateLimits: [{ kind: 'five_hour', percentUsed: startPct }] } }))
   on('session.start', (_$: any, e: any) => ({ cwd: e.cwd }))
   on('session.attach', (_$: any, e: any) => ({ clientId: e.clientId }))
   on('session.measure', (_$: any, e: any) => ({ changed: e.changed }))
@@ -29,6 +29,8 @@ async function setup($: any, on: any, busy: boolean, startPct = 96) {
   return ran
 }
 
+const RUN = ['model haiku', 'effort high', 'compact', 'model opus', 'effort high']
+
 const measure = (pct: number, resetsAt = '2030-01-01T00:00:00Z') => ({
   context: { window: 1 },
   rateLimits: [{ kind: 'five_hour', percentUsed: pct, resetsAt }],
@@ -44,11 +46,11 @@ test('99% mid-turn: abort the turn, then compact once per window', { timeoutMs: 
 
   await $.session.measure(measure(99))
   await clock.advance(3000)
-  expect(ran).toEqual(['abort t1', 'effort low', 'compact', 'effort high'])
+  expect(ran).toEqual(['abort t1', ...RUN])
 
   await $.session.measure(measure(100))
   await clock.advance(3000)
-  expect(ran.length).toBe(4)
+  expect(ran.length).toBe(1 + RUN.length)
 })
 
 test('check cadence follows the last seen percent: below 75% waits 5 min', { timeoutMs: 20000 }, async ($, on) => {
@@ -58,7 +60,7 @@ test('check cadence follows the last seen percent: below 75% waits 5 min', { tim
   await clock.advance(120000)
   expect(ran).toEqual([])
   await clock.advance(200000)
-  expect(ran).toEqual(['effort low', 'compact', 'effort high'])
+  expect(ran).toEqual([...RUN])
 })
 
 test('99% while idle: compact without abort', { timeoutMs: 20000 }, async ($, on) => {
@@ -66,7 +68,7 @@ test('99% while idle: compact without abort', { timeoutMs: 20000 }, async ($, on
   const ran = await setup($, on, false)
   await $.session.measure(measure(99))
   await clock.advance(3000)
-  expect(ran).toEqual(['effort low', 'compact', 'effort high'])
+  expect(ran).toEqual([...RUN])
 })
 
 test('99% with the 5h reset under 59 min away: no compact', { timeoutMs: 20000 }, async ($, on) => {
@@ -84,7 +86,7 @@ test('99% with the 5h reset 60 min away: compact', { timeoutMs: 20000 }, async (
   const ran = await setup($, on, false)
   await $.session.measure(measure(99, new Date(start + 60 * 60000).toISOString()))
   await clock.advance(3000)
-  expect(ran).toEqual(['effort low', 'compact', 'effort high'])
+  expect(ran).toEqual([...RUN])
 })
 
 const summary = [{ role: 'assistant', text: 'summary', toolUses: [] }] as const
@@ -100,7 +102,7 @@ test('a manual compact within the grace holds the auto compact, after it fires',
   expect(ran).toEqual([])
 
   await clock.advance(600001)
-  expect(ran).toEqual(['effort low', 'compact', 'effort high'])
+  expect(ran).toEqual([...RUN])
 })
 
 test('a skipped compact does not hold the auto compact', { timeoutMs: 20000 }, async ($, on) => {
@@ -110,7 +112,7 @@ test('a skipped compact does not hold the auto compact', { timeoutMs: 20000 }, a
   await $.session.compact({ trigger: 'manual', messages: prompt })
   await $.session.measure(measure(99))
   await clock.advance(3000)
-  expect(ran).toEqual(['effort low', 'compact', 'effort high'])
+  expect(ran).toEqual([...RUN])
 })
 
 test('a precompute compact does not hold the auto compact', { timeoutMs: 20000 }, async ($, on) => {
@@ -120,7 +122,7 @@ test('a precompute compact does not hold the auto compact', { timeoutMs: 20000 }
   await $.session.compact({ trigger: 'precompute', messages: prompt })
   await $.session.measure(measure(99))
   await clock.advance(3000)
-  expect(ran).toEqual(['effort low', 'compact', 'effort high'])
+  expect(ran).toEqual([...RUN])
 })
 
 test('a subagent turn does not clear isBusy: 99% still aborts the main turn', { timeoutMs: 20000 }, async ($, on) => {
@@ -129,7 +131,7 @@ test('a subagent turn does not clear isBusy: 99% still aborts the main turn', { 
   await $.turn.complete({ answer: '', durationMs: 1, isAborted: false, turnId: 's1', reason: 'answer', agentId: 'a1' })
   await $.session.measure(measure(99))
   await clock.advance(3000)
-  expect(ran).toEqual(['abort t1', 'effort low', 'compact', 'effort high'])
+  expect(ran).toEqual(['abort t1', ...RUN])
 })
 
 test('autoCompact off: 99% neither aborts nor compacts', { timeoutMs: 20000 }, async ($, on) => {
@@ -153,6 +155,13 @@ test('autoCompact back on from the gear: the next 99% compacts', { timeoutMs: 20
   await pane.press({ key: 'gear' })
   await pane.press({ key: 'set-autoCompact' })
   await clock.advance(61000)
-  expect(ran).toEqual(['effort low', 'compact', 'effort high'])
+  expect(ran).toEqual([...RUN])
 })
 
+test('99% never touches a context under 250k', { timeoutMs: 20000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const ran = await setup($, on, true, 96, 249000)
+  await $.session.measure(measure(99))
+  await clock.advance(5000)
+  expect(ran).toEqual([])
+})

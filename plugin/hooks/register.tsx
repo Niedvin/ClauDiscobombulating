@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { AskOptions, Elements, EngineInterface, Hook, Register, RenderElement, Timer, TurnStepChunk } from 'claude-code'
 
 import type { AgentLive, Context, Counted, Draft, Limit, Live, Pending, Prefs, Timer as Alarm, Tree } from '../types'
-import { ALERT_PS, ALERT_SH, JUDGE_PROMPT, guessKind, isLimit, isTrue, kindPrompt, parseKind, xml } from './alerts'
+import { ALERT_PS, ALERT_SH, guessKind, isCompactNow, isLimit, judgePrompt, kindPrompt, parseKind, xml } from './alerts'
 import type { Kind, TurnKind } from './alerts'
 import { DANCE_MS, REVEAL_MS, danceCells } from './dance'
 import type { Head } from './dance'
@@ -53,7 +53,17 @@ const GROW_FRAME_MS = 40
 const TREE_MIN_ROWS = 3
 const ALERT_TITLE = 'ClauDiscobombulating Notification'
 const PREFS_PANE = 'ClauDiscobombulating-settings'
-const SMART_GAP_MS = 15 * 60000
+// user: a dialogue of short replies must not be checked over and over, only long work of the model — 2026-12-24
+const SMART_WORK_MS = 5 * 60000
+const SMART_MILESTONE_TOKENS = 10000
+const SMART_BLIND_TOKENS = 40000
+// user: the 99% compact never touches a context under 250k — 2026-12-24
+const LIMIT_COMPACT_FROM = 250000
+// the engine's minimum is 100000, and it compacts ≈33k below; the odd 1 marks the value as ours — 2026-12-24
+const FORCED_WINDOW = '100001'
+const FORCED_FROM = 80000
+const JUDGE_MS = 60000
+const ASK_SETTLE_MS = 3000
 const TOKEN_STEPS = { smartFrom: 50000, missFrom: 25000 }
 const VOLUME_STEP = 10
 const RING_GAP_MS = 2000
@@ -175,14 +185,14 @@ const UK = {
   setUpdateNotify: 'Сповіщення про версії',
   setSilentUpdate: 'Тихе оновлення',
   smartCompact: 'Задача закінчена: smart compact',
-  smartNotYet: 'Smart: задача ще не закінчена, без compact',
+  smartStep: 'Крок закінчено: smart compact, робота йде далі',
   ringDone: 'Готово',
   ringQuestion: 'Є питання',
   ringError: 'Помилка',
   ringLimit: 'Ліміт закінчився',
   introYes: 'Увімкнути',
   introNo: 'Ні',
-  introSmart: 'Smart autocompact. Коли контекст сесії більший за 400k токенів, після фінальної відповіді Claude (не частіше ніж раз на 15 хв) Haiku перечитує всю сесію і вирішує, чи задача справді закінчена. Якщо так — сам робить compact. Якщо щось недороблено або деталі ще потрібні — нічого не чіпає. Вибір завжди можна змінити в налаштуваннях (⚙). Увімкнути Smart autocompact?',
+  introSmart: 'Smart autocompact. Модель, з якою ти працюєш, сама вибирає момент для compact: коли задача чи крок закінчені, а не посеред роботи. Перевірка починається від 400k токенів і лише коли модель працювала понад 5 хвилин після попередньої. Одна перевірка коштує приблизно як один крок роботи. Вибір завжди можна змінити в налаштуваннях (⚙). Увімкнути Smart autocompact?',
   introBell: 'Сповіщення зі звуком, коли Claude закінчив роботу, чекає твоєї відповіді, впав з помилкою або вперся в ліміт. Поки він чекає субагентів чи фонові задачі — тиша. Види сповіщень і гучність (зараз 40%) завжди можна змінити в налаштуваннях (⚙). Увімкнути сповіщення?',
   back: '← назад',
   on: 'увімк',
@@ -252,14 +262,14 @@ const EN: typeof UK = {
   setUpdateNotify: 'Version notifications',
   setSilentUpdate: 'Silent update',
   smartCompact: 'Task finished: smart compact',
-  smartNotYet: 'Smart: task not finished yet, no compact',
+  smartStep: 'Step finished: smart compact, the work goes on',
   ringDone: 'Done',
   ringQuestion: 'Question',
   ringError: 'Error',
   ringLimit: 'Limit reached',
   introYes: 'Turn on',
   introNo: 'No',
-  introSmart: 'Smart autocompact. Once the session context is over 400k tokens, after a final answer of Claude (at most once in 15 min) Haiku reads the whole session and decides whether the task is really finished. If yes, it compacts on its own. If something is unfinished or the details are still needed, it touches nothing. You can always change this in the settings (⚙). Turn on Smart autocompact?',
+  introSmart: 'Smart autocompact. The model you work with picks the moment to compact: when a task or a step is finished, not in the middle of it. It starts checking at 400k tokens, and only after the model has worked over 5 minutes since the last check. One check costs about as much as one step of work. You can always change this in the settings (⚙). Turn on Smart autocompact?',
   introBell: 'Notifications with sound when Claude has finished, waits for your answer, failed with an error or hit the limit. While it waits for subagents or background tasks it stays silent. The kinds and the volume (40% now) can always be changed in the settings (⚙). Turn on notifications?',
   back: '← back',
   on: 'on',
@@ -310,7 +320,6 @@ const PREF_DEFAULTS: Prefs = {
   cacheVol: 40,
 }
 const prefs = atom({ plugin: 'ClauDiscobombulating', key: 'prefs' } as const, PREF_DEFAULTS)
-const smartAt = atom({ plugin: 'ClauDiscobombulating', key: 'smartAt' } as const, 0)
 const intro = atom({ plugin: 'ClauDiscobombulating', key: 'intro' } as const, 0)
 // the store outlives the /resume and /clear atom reset: this cache is the truth the draws mirror — 2026-11-03
 let prefsCache: Prefs = { ...PREF_DEFAULTS }
@@ -1024,39 +1033,68 @@ let turnSeq = 0
 let stopTasks: { id: string; type: string; description: string; command?: string }[] = []
 let hasCrons = false
 let failure = ''
+let lastRequest = ''
 
 async function turnKind($: EngineInterface, answer: string): Promise<TurnKind> {
   if (!answer.trim()) return 'waiting'
   const rows = await read($, agents)
   if (stopTasks.some(t => !/^(?:shell|monitor)$/i.test(t.type) || !!rows[t.id] || AGENT_CLI.test(t.command ?? ''))) return 'waiting'
   const running = [...stopTasks.map(t => t.command || t.description), ...(hasCrons ? ['a scheduled wake-up of this session'] : [])]
-  const r = await $.model.complete({ model: 'haiku', effort: 'low', maxTokens: 1024, timeoutMs: 12000, prompt: kindPrompt(answer, running) }).catch(() => undefined)
+  // Haiku took every "shall I also…?" for a question, Sonnet none in 118 real answers — 2026-12-24
+  const r = await $.model.complete({ model: 'sonnet', effort: 'low', maxTokens: 1024, timeoutMs: 20000, prompt: kindPrompt(lastRequest, answer, running) }).catch(() => undefined)
   return (r?.isAnswered ? parseKind(r.text) : undefined) ?? guessKind(answer, running.length)
 }
 
-async function isSmartDue($: EngineInterface) {
-  if (!prefsCache.smart || isCompacting || isCompactRun || !(await isAttended($))) return false
-  if ((await $.clock.now()) - (await read($, smartAt)) < SMART_GAP_MS) return false
-  const u = await $.session.usage().catch(() => undefined)
-  return (u?.context.tokens ?? 0) >= prefsCache.smartFrom
+type Room = { used: number; limit: number; canForce: boolean }
+let judgedAt = 0
+let isMilestone = false
+let isJudging = false
+let forced: { previous: string | undefined } | undefined
+let workedMs = 0
+let workSince = 0
+
+const worked = (now: number) => workedMs + (workSince ? now - workSince : 0)
+
+function restartWork(now: number) {
+  workedMs = 0
+  if (workSince) workSince = now
 }
 
-async function smartCompact($: EngineInterface, seq: number) {
-  const at = await $.clock.now()
-  await update($, smartAt, () => at)
-  const ask = () => $.model.complete({ from: {}, model: 'haiku', effort: 'medium', prompt: JUDGE_PROMPT, timeoutMs: 300000 }).catch(err => String(err))
-  let r = await ask()
-  if (typeof r !== 'string' && !r.isAnswered && r.reason === 'empty-reply') r = await ask()
-  const said = typeof r === 'string' ? r : r.isAnswered ? r.text : r.reason
-  await note($, `smart judge → ${said.trim().slice(0, 60)}`)
-  if (typeof r === 'string' || !r.isAnswered) {
-    await update($, smartAt, () => 0)
-    return
+async function smartRoom($: EngineInterface): Promise<Room | undefined> {
+  if (!prefsCache.smart || isCompacting || isCompactRun) return undefined
+  const used = (await $.session.usage().catch(() => undefined))?.context.tokens ?? 0
+  if (used < judgedAt) judgedAt = 0
+  if (used < prefsCache.smartFrom || worked(await $.clock.now()) < SMART_WORK_MS || !(await isAttended($))) return undefined
+  const context = (await $.session.usage({ breakdown: 'summary' }).catch(() => undefined))?.context
+  const threshold = context?.breakdown?.isAutoCompactEnabled ? context.breakdown.autoCompactThreshold : undefined
+  const limit = threshold || context?.window || 0
+  if (!limit) return undefined
+  return { used, limit, canForce: !!threshold }
+}
+
+async function judge($: EngineInterface, room: Room, isMidTurn: boolean) {
+  isJudging = true
+  isMilestone = false
+  judgedAt = room.used
+  restartWork(await $.clock.now())
+  const stop = new AbortController()
+  const timer = $.clock.after(JUDGE_MS, () => stop.abort())
+  try {
+    const r = await $.model.fork({ prompt: judgePrompt({ ...room, isMidTurn }), effort: 'low' }, { signal: stop.signal }).catch(err => String(err))
+    const said = typeof r === 'string' ? r : r.isAnswered ? r.text : r.reason
+    const cost = typeof r === 'string' || !('usage' in r) ? '' : ` [${r.usage.input_tokens + r.usage.cache_creation_input_tokens} new, ${r.usage.cache_read_input_tokens} cached, ${r.usage.output_tokens} out]`
+    await note($, `smart ${isMidTurn ? 'mid-turn' : 'turn end'} at ${kTok(room.used)}/${kTok(room.limit)}: ${said.trim().slice(0, 120)}${cost}`)
+    return typeof r !== 'string' && r.isAnswered && isCompactNow(r.text)
+  } finally {
+    timer.cancel()
+    isJudging = false
   }
-  if (!isTrue(r.text)) {
-    if (seq === turnSeq && !isBusy) $.ui.toast(tr.smartNotYet)
-    return
-  }
+}
+
+async function smartCompact($: EngineInterface, seq: number, isWaiting: boolean) {
+  const room = await smartRoom($)
+  if (!room || isJudging || (isWaiting && room.used - judgedAt < SMART_MILESTONE_TOKENS)) return
+  if (!(await judge($, room, false))) return
   if (seq !== turnSeq || isBusy || isCompacting || isCompactRun || !prefsCache.smart) return
   // a draft in the prompt box is the next task on its way: it would wait out the compact — 2026-12-09
   const draftText = await $.prompt.read().then(b => b.text).catch(() => '')
@@ -1070,6 +1108,34 @@ async function smartCompact($: EngineInterface, seq: number) {
   }
 }
 
+async function smartMidTurn($: EngineInterface) {
+  if (!prefsCache.smart || isJudging || forced || !isBusy) return
+  // the fork sees calls up to the last request only: a step closed by this very call waits for the next one — 2026-12-24
+  const isClosed = isMilestone
+  const room = await smartRoom($)
+  if (!room?.canForce || room.used < FORCED_FROM || isJudging) return
+  if (room.used - judgedAt < (isClosed ? SMART_MILESTONE_TOKENS : SMART_BLIND_TOKENS)) return
+  const seq = turnSeq
+  if (!(await judge($, room, true)) || seq !== turnSeq || !isBusy || forced || isCompacting || isCompactRun) return
+  // the window is the whole process's: a running subagent would be compacted with it — 2026-12-24
+  if ((await $.agent.list().catch(() => [])).some(a => a.status === 'running')) return
+  // $.session.compact refuses while a turn runs; a lowered window makes the engine compact before the next step — 2026-12-24
+  forced = { previous: await $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW') }
+  await $.env.set('CLAUDE_CODE_AUTO_COMPACT_WINDOW', FORCED_WINDOW)
+  $.ui.toast(tr.smartStep)
+}
+
+async function releaseWindow($: EngineInterface) {
+  if (!forced) return
+  const { previous } = forced
+  forced = undefined
+  await $.env.set('CLAUDE_CODE_AUTO_COMPACT_WINDOW', previous)
+}
+
+const MILESTONE_TOOL = /^(?:TodoWrite|TaskUpdate|.*__update_plan)$/
+const COMMIT = /\bgit\b[^\n;&|]*\bcommit\b/
+const isStepClosed = (tool: string, command: unknown) => MILESTONE_TOOL.test(tool) || (typeof command === 'string' && COMMIT.test(command))
+
 async function afterTurn($: EngineInterface, seq: number, reason: string, answer: string) {
   if (reason === 'aborted') return
   if (reason !== 'answer') {
@@ -1078,20 +1144,16 @@ async function afterTurn($: EngineInterface, seq: number, reason: string, answer
     if (seq === turnSeq) await ring($, isLimit(failure, answer) ? 'limit' : 'error')
     return
   }
-  const isSmart = await isSmartDue($)
+  const isSmart = !!(await smartRoom($))
   if (!isSmart && ((!prefsCache.done && !prefsCache.question) || !(await isAttended($)))) return
   const kind = await turnKind($, answer)
   // the session turns idle a moment after the turn's end; busy past that = a background agent — 2026-12-09
   await $.clock.sleep(300)
   const status = (await $.session.info().catch(() => undefined))?.state?.status
   await note($, `turn end: ${kind}${status ? ` (${status})` : ''}`)
-  if (seq !== turnSeq || isBusy || status === 'busy' || kind === 'waiting') return
-  if (kind === 'question') {
-    await ring($, 'question')
-    return
-  }
-  void ring($, 'done').catch(() => undefined)
-  if (isSmart) await smartCompact($, seq)
+  if (seq !== turnSeq || isBusy || status === 'busy') return
+  if (kind !== 'waiting') void ring($, kind === 'question' ? 'question' : 'done').catch(() => undefined)
+  if (isSmart) await smartCompact($, seq, kind === 'waiting')
 }
 
 // the states that wait on the person's word; `dialog open` is a menu they opened themselves — 2026-12-09
@@ -1286,6 +1348,9 @@ async function compactOnHaiku($: EngineInterface, instructions: string) {
   } finally {
     if (isSwitch) {
       await runInjected($, 'model', fam?.id ?? model).catch(() => undefined)
+      // an older Claude Code reads `opus` as Opus 5.5: a session on 5.6 came back a version down — 2026-12-24
+      const back = await $.session.model().catch(() => model)
+      if (back !== model) await runInjected($, 'model', model).catch(() => undefined)
       await update($, live, l => ({ ...l, model }))
     }
     if (isRaise && (isSwitch || isLevel(effort))) {
@@ -1429,6 +1494,8 @@ async function autoCompact($: EngineInterface) {
   isCompacting = true
   try {
     if (now - (await read($, compactedAt)) < COMPACT_GRACE_MS) return
+    const used = (await $.session.usage().catch(() => undefined))?.context.tokens ?? (await guessTokens($))
+    if (used < LIMIT_COMPACT_FROM) return
     const key = five.resetsAt ?? `t${Math.floor(now / 18000000)}`
     if ((await read($, compactedFor)) === key) return
     $.ui.toast(tr.autoCompact(Math.floor(five.percentUsed)))
@@ -2258,6 +2325,8 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     await loadPrefs($).catch(err => note($, `prefs failed ${String(err)}`))
     // subagents die with the process: anything the store kept is a ghost — 2026-10-15
     await update($, agents, () => ({})).catch(() => undefined)
+    // a reload between the forced window and its compaction loses `forced`, and the env would stay at 100k — 2026-12-24
+    if ((await $.env.get('CLAUDE_CODE_AUTO_COMPACT_WINDOW').catch(() => undefined)) === FORCED_WINDOW) await $.env.set('CLAUDE_CODE_AUTO_COMPACT_WINDOW', undefined).catch(() => undefined)
     tailSeen.clear()
     outputTried.clear()
     tailAt = 0
@@ -2341,6 +2410,10 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
         await update($, compactedAt, () => doneAt)
         await update($, sinceCompact, () => 0)
         isCompacted = true
+        judgedAt = 0
+        isMilestone = false
+        restartWork(doneAt)
+        await releaseWindow($)
         lastActive = doneAt
         await update($, activeAt, () => doneAt)
       } catch {}
@@ -2356,6 +2429,7 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     failure = ''
     turnId = e.turnId
     lastActive = await $.clock.now()
+    workSince = lastActive
     await update($, activeAt, () => lastActive)
     return next(e)
   })
@@ -2378,6 +2452,7 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
       return next(e)
     }
     isBusy = false
+    await releaseWindow($).catch(() => undefined)
     if (stepEffort) {
       const level = stepEffort
       stepEffort = ''
@@ -2389,6 +2464,8 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     }
     kickCount($)
     lastActive = await $.clock.now()
+    workedMs = worked(lastActive)
+    workSince = 0
     await update($, activeAt, () => lastActive)
     await countSinceCompact($)
     const seq = ++turnSeq
@@ -2411,8 +2488,8 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     const seq = ++waitSeq
     const why = e.waitingFor ?? ''
     if (e.status === 'waiting' && !asking && ASKS.has(why)) {
-      // a prompt some hook answers by itself is gone within the second — 2026-12-09
-      $.clock.after(1000, () => {
+      // a prompt a hook or the desktop app answers by itself is gone by then — 2026-12-24
+      $.clock.after(ASK_SETTLE_MS, () => {
         if (seq === waitSeq) void ring($, 'question').catch(() => undefined)
       })
     }
@@ -2538,6 +2615,7 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
   })
 
   on('prompt.submit', async ($, e, next) => {
+    if (e.origin?.kind !== 'task-notification' && e.text.trim()) lastRequest = e.text
     if (e.origin?.kind === 'task-notification') {
       // an orphan summary lists several stopped ids, the notification's own first — 2026-11-02
       for (const m of e.text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) await finishAgent($, m[1]!.trim()).catch(() => undefined)
@@ -2547,7 +2625,13 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
 
   on('tool.call', async ($, e, next) => {
     const id = e.agentId
-    if (!id || !(await read($, agents))[id]) return next(e)
+    if (!id) {
+      void smartMidTurn($).catch(err => note($, `smart failed ${String(err)}`))
+      const r = await next(e)
+      if (isStepClosed(e.tool, (e as { command?: unknown }).command)) isMilestone = true
+      return r
+    }
+    if (!(await read($, agents))[id]) return next(e)
     const hint = toolHint(e as unknown as Record<string, unknown>)
     const line = `⚙ ${e.tool}${hint ? ` ${hint}` : ''}`
     await patchAgent($, id, { line }).catch(() => undefined)

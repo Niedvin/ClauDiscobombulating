@@ -28,7 +28,7 @@ export type Prefs = {
 
 declare module 'claude-code' {
   interface PluginState {
-    'ClauDiscobombulating': { limits: Limit[]; live: Live; pending: Pending; agents: Record<string, AgentLive>; flag: string; log: string[]; latest: string; paneUp: boolean; timer: Timer; draft: Draft; showResetAt: boolean; cacheLeft: number; activeAt: number; alerted: number; compactedFor: string; compactedAt: number; sinceCompact: number; context: Context; full: boolean; minute: number; countMode: boolean; counted: Counted; dance: number; reveal: number; tree: Tree; cwd: string; agentsTop: number; grow: number; settings: boolean; prefs: Prefs; smartAt: number; intro: number }
+    'ClauDiscobombulating': { limits: Limit[]; live: Live; pending: Pending; agents: Record<string, AgentLive>; flag: string; log: string[]; latest: string; paneUp: boolean; timer: Timer; draft: Draft; showResetAt: boolean; cacheLeft: number; activeAt: number; alerted: number; compactedFor: string; compactedAt: number; sinceCompact: number; context: Context; full: boolean; minute: number; countMode: boolean; counted: Counted; dance: number; reveal: number; tree: Tree; cwd: string; agentsTop: number; grow: number; settings: boolean; prefs: Prefs; intro: number }
   }
 }
 
