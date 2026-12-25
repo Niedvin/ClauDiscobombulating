@@ -181,6 +181,8 @@ const UK = {
   setLimit: 'Ліміт',
   setCacheVol: 'Cache miss',
   setAllVol: 'Гучність усіх',
+  setSounds: 'Набір звуків',
+  packs: { cats: 'Коти', light: 'Легкі' },
   grpUpdate: 'Оновлення',
   setUpdateNotify: 'Сповіщення про версії',
   setSilentUpdate: 'Тихе оновлення',
@@ -258,6 +260,8 @@ const EN: typeof UK = {
   setLimit: 'Limit',
   setCacheVol: 'Cache miss',
   setAllVol: 'All volumes',
+  setSounds: 'Sound pack',
+  packs: { cats: 'Cats', light: 'Light' },
   grpUpdate: 'Updates',
   setUpdateNotify: 'Version notifications',
   setSilentUpdate: 'Silent update',
@@ -318,6 +322,7 @@ const PREF_DEFAULTS: Prefs = {
   limit: false,
   limitVol: 40,
   cacheVol: 40,
+  sounds: 'cats',
 }
 const prefs = atom({ plugin: 'ClauDiscobombulating', key: 'prefs' } as const, PREF_DEFAULTS)
 const intro = atom({ plugin: 'ClauDiscobombulating', key: 'intro' } as const, 0)
@@ -972,9 +977,14 @@ const showsCache = (min: number, surface: string) => min >= 0 && (surface === 'd
 
 const assetPath = ($: EngineInterface, name: string) => `${$.plugin.root.replace(/\\/g, '/')}/assets/${name}`
 
+type Pack = keyof typeof UK.packs
+const PACK_DIRS: Record<Pack, string> = { cats: '', light: 'light/' }
+const PACKS = Object.keys(PACK_DIRS) as Pack[]
+const packOf = (name: string): Pack => PACKS.find(x => x === name) ?? 'cats'
+
 // a kind without its own file yet borrows the cache alert's sound — 2026-12-09
 async function soundFile($: EngineInterface, kind: Kind) {
-  const own = assetPath($, `${kind}.mp3`)
+  const own = assetPath($, `${kind === 'cache' ? '' : PACK_DIRS[packOf(prefsCache.sounds)]}${kind}.mp3`)
   return (await $.fs.exists(own).catch(() => false)) ? own : assetPath($, 'cache-alert.mp3')
 }
 
@@ -1411,11 +1421,21 @@ async function nudgeVolume($: EngineInterface, keys: VolumePref[], kind: Kind, d
   const top = Math.max(...keys.map(k => prefsCache[k]))
   const volume = clamp(top + dir * VOLUME_STEP, 0, 100)
   await setPrefs($, Object.fromEntries(keys.map(k => [k, volume])))
+  preview($, kind, volume)
+}
+
+function preview($: EngineInterface, kind: Kind, volume: number) {
   previewTimer?.cancel()
   previewTimer = $.clock.after(400, () => void sendAlert($, kind, volume, ''))
 }
 
-type SettingRow = { id: string; label: string; on?: boolean; press?: () => unknown; value?: string; nudge?: (dir: number) => unknown }
+async function nudgePack($: EngineInterface, dir: number) {
+  const next = (PACKS.indexOf(packOf(prefsCache.sounds)) + dir + PACKS.length) % PACKS.length
+  await setPrefs($, { sounds: PACKS[next]! })
+  preview($, 'done', prefsCache.doneVol)
+}
+
+type SettingRow = { id: string; label: string; on?: boolean; press?: () => unknown; value?: string; isChoice?: boolean; nudge?: (dir: number) => unknown }
 type SettingGroup = { id: string; title: string; rows: SettingRow[] }
 
 function settingGroups($: EngineInterface, p: Prefs): SettingGroup[] {
@@ -1436,6 +1456,7 @@ function settingGroups($: EngineInterface, p: Prefs): SettingGroup[] {
         { ...flip('limit', tr.setLimit), ...volume('limitVol', 'limit') },
         { id: 'cacheVol', label: tr.setCacheVol, ...volume('cacheVol', 'cache') },
         { id: 'allVol', label: tr.setAllVol, value: isEven ? `${p.doneVol}%` : '≠', nudge: dir => nudgeVolume($, VOLUMES, 'done', dir) },
+        { id: 'sounds', label: tr.setSounds, value: tr.packs[packOf(p.sounds)], isChoice: true, nudge: dir => nudgePack($, dir) },
       ],
     },
     { id: 'update', title: tr.grpUpdate, rows: [flip('updateNotify', tr.setUpdateNotify), flip('silentUpdate', tr.setSilentUpdate)] },
@@ -1456,9 +1477,9 @@ function plainSettings($: EngineInterface, ui: Pick<Elements['desktop'], 'Box' |
             <Box key={row.id} flexDirection="row" alignItems="center" justifyContent="space-between" width={Math.min(width, 60)}>
               <Text>{row.label}</Text>
               <Box flexDirection="row" alignItems="center" gap={1}>
-                {row.nudge ? <Button key={`${row.id}-down`} label="−" onPress={() => void row.nudge?.(-1)} /> : null}
+                {row.nudge ? <Button key={`${row.id}-down`} label={row.isChoice ? '◀' : '−'} onPress={() => void row.nudge?.(-1)} /> : null}
                 {row.nudge ? <Text>{row.value ?? ''}</Text> : null}
-                {row.nudge ? <Button key={`${row.id}-up`} label="+" onPress={() => void row.nudge?.(1)} /> : null}
+                {row.nudge ? <Button key={`${row.id}-up`} label={row.isChoice ? '▶' : '+'} onPress={() => void row.nudge?.(1)} /> : null}
                 {row.press ? <Button key={row.id} label={row.on ? `● ${tr.on}` : `○ ${tr.off}`} onPress={() => void row.press?.()} /> : null}
               </Box>
             </Box>

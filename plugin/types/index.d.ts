@@ -24,6 +24,7 @@ export type Prefs = {
   limit: boolean
   limitVol: number
   cacheVol: number
+  sounds: string
 }
 
 declare module 'claude-code' {

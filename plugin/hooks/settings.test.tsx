@@ -12,7 +12,7 @@ const at = (tree: any, key: string): any => {
   return undefined
 }
 
-function stub(on: any) {
+function stub(on: any, env: Record<string, string> = {}) {
   const store: Record<string, unknown> = {}
   on('store.get', (_$: any, e: any) => ({ value: store[e.key] }))
   on('store.set', (_$: any, e: any) => {
@@ -22,7 +22,7 @@ function stub(on: any) {
   on('session.model', () => ({ value: 'claude-opus-5-5' }))
   on('settings.read', () => ({ value: {} }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1 }, rateLimits: [] } }))
-  on('env.get', (_$: any, e: any) => ({ value: e.name === 'CLAUDISCOBOMBULATING_LANG' ? 'uk' : undefined }))
+  on('env.get', (_$: any, e: any) => ({ value: { CLAUDISCOBOMBULATING_LANG: 'uk', ...env }[e.name as string] }))
   on('tool.register', (_$: any, e: any) => ({ value: { tool: e.name } }))
   on('command.register', (_$: any, e: any) => ({ value: { command: e.name } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -100,4 +100,32 @@ test('settings rows: one hover scope and one inside-width text per row, and the 
 
   await pane.press({ key: 'settings-back-bl' })
   expect(JSON.stringify(await pane.drawn())).not.toContain('Налаштування')
+})
+
+test('sound pack: the arrow switches it, stores it and plays its done sound; the cache alert has no pack', { timeoutMs: 20000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const store = stub(on, { OS: 'Windows_NT', USERPROFILE: '/h' })
+  const played: string[] = []
+  on('fs.exists', (_$: any, e: any) => ({ value: !/cache\.mp3$/.test(e.path) }))
+  on('process.run', (_$: any, e: any) => {
+    if (e.init?.env?.PB_SOUND) played.push(e.init.env.PB_SOUND.replace(/.*assets\//, ''))
+    return { value: { exitCode: 0, stdout: '', stderr: '' } }
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(1100)
+  const pane = await $.ui.mount({ plugin: 'ClauDiscobombulating', surface: 'terminal', component: 'Pane', requestId: 'ClauDiscobombulating', props: PANE })
+  await pane.press({ key: 'gear' })
+  expect(JSON.stringify(await pane.drawn())).toContain('Коти')
+
+  await pane.press({ key: 'sounds-up' })
+  await clock.advance(500)
+  expect(store.sounds).toBe('light')
+  expect(JSON.stringify(await pane.drawn())).toContain('Легкі')
+
+  await pane.press({ key: 'cacheVol-up' })
+  await clock.advance(500)
+  await pane.press({ key: 'sounds-up' })
+  await clock.advance(500)
+  expect(store.sounds).toBe('cats')
+  expect(played).toEqual(['light/done.mp3', 'cache-alert.mp3', 'done.mp3'])
 })
