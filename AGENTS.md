@@ -91,7 +91,7 @@ Same look as the opencode sidebar, packed from the top: name banner (bordered, n
 
 Published as marketplace `ClauDiscobombulating` (repo root has `.claude-plugin/marketplace.json`). Users: `.\install.ps1 -Repo Niedvin/ClauDiscobombulating` — also writes `extraKnownMarketplaces.ClauDiscobombulating` (github source, `autoUpdate: true`) into `settings.json` (backup in `.backups/`); `-Uninstall` removes it. Local install leaves settings alone.
 
-Version: never bump per fix. Batch fixes and features; bump once, only when the user asks to push/release, to the version they name (else the next minor). A string of 0.0.1 bumps spams every install with updates.
+Version: never bump per fix. Batch fixes and features; bump once, only when the user asks to push/release, to the version they name; none named → +0.0.1 when the release holds only fixes, +0.1 when it has a feature. A string of 0.0.1 bumps spams every install with updates.
 
 Release: bump `version` in `plugin.json`, commit (`release: X.Y.Z`), push, then `gh release create vX.Y.Z --title "ClauDiscobombulating X.Y.Z" --generate-notes` — one GitHub release per shipped version. Installed copies pull it.
 
