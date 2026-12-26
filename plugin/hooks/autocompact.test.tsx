@@ -20,6 +20,7 @@ async function setup($: any, on: any, busy: boolean, startPct = 96, tokens?: num
   on('env.get', () => ({ value: undefined }))
   on('env.set', () => ({ value: undefined }))
   on('command.run', (_$: any, e: any) => {
+    if (e.args === 'current') return { text: 'Current effort level: xhigh (x)' }
     ran.push(`${e.command} ${e.args}`.trim())
     return { text: e.command === 'effort' ? `Set effort level to ${e.args} (this session only): x` : 'ok' }
   })
@@ -29,7 +30,7 @@ async function setup($: any, on: any, busy: boolean, startPct = 96, tokens?: num
   return ran
 }
 
-const RUN = ['model haiku', 'effort high', 'compact', 'model opus', 'effort high']
+const RUN = ['model haiku', 'effort high', 'compact', 'model opus', 'effort xhigh']
 
 const measure = (pct: number, resetsAt = '2030-01-01T00:00:00Z') => ({
   context: { window: 1 },

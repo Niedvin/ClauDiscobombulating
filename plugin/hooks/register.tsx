@@ -1326,11 +1326,16 @@ async function compact($: EngineInterface, instructions = ''): Promise<boolean> 
   }
 }
 
+// a level given at launch (`--effort`, the desktop app) is in no settings source: only `/effort current` names it — 2026-12-26
+async function engineEffort($: EngineInterface) {
+  const r = await runInjected($, 'effort', 'current').catch(() => undefined)
+  return parseEffort(r?.text ?? '') ?? ''
+}
+
 async function compactOnHaiku($: EngineInterface, instructions: string) {
   const model = await $.session.model()
-  // live is only polled in full mode, so desktop reads the effort from the app flag or saved settings — 2026-10-06
   const flagged = ((await $.settings.read({ source: 'flag' })) as SavedSettings).effortLevel
-  const effort = (await read($, live)).effort || (isLevel(flagged) ? flagged : await savedEffort($, model))
+  const effort = (await engineEffort($)) || (await read($, live)).effort || (isLevel(flagged) ? flagged : await savedEffort($, model))
   const fam = MODELS[modelIndex(model)]
   const isSwitch = fam?.family !== 'haiku'
   const isRaise = isSwitch || effort !== 'high'

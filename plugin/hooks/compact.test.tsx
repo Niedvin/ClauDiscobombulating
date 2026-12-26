@@ -23,6 +23,7 @@ async function run($: any, on: any, clock: any, idleMin: number, model: string, 
   on('turn.start', (_$: any, e: any) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
   on('command.run', (_$: any, e: any) => {
+    if (e.args === 'current') return { text: `Current effort level: ${effort} (x)` }
     if (confirmation && e.command === 'effort' && override !== e.args) {
       ran.push(`confirmation ${e.args}`)
       throw new Error('Cached effort needs confirmation')
