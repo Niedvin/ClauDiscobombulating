@@ -45,11 +45,13 @@ opencode already has a sidebar; the plugin adds its blocks there, under opencode
 - Message timer (click or wheel on hours / minutes, click the text to edit it), Sessions, Resume, Compact. Resume and the timer send with the model picked in the prompt.
 - Model (click opens the model list) and Effort, the model variant: ◀ ▶, the wheel over the box, or `ctrl+t` (opencode's own key, shown on the box).
 - Update check: `✦ new vX` under the header; a click downloads the new files, opencode reloads them.
+- Notifications with sound (opt-in, asked once): the agent finished, asks you something (a question, a permission), failed, or hit a limit. Silent while subagents or background jobs run. Each kind has its own switch and volume in ⚙.
+- Smart autocompact (opt-in, asked once): from 400k tokens, after a final answer, the session's model reads the session and compacts only when the task is finished.
 - Before the first message (opencode's home screen, which has no sidebar) the plugin draws its own panel on the right, same width: Sessions, Model, Effort and the limits. Terminal wider than 120 columns, as opencode's own sidebar.
 
-Not in opencode: Claude limits, cache timer, auto compact.
+Not in opencode: Claude limits, cache timer, 99% auto compact.
 
-Files: `~/.config/opencode/plugins/claudiscobombulating/` (`tui.tsx`, `plugin.json`). The install script asks for it when opencode is found.
+Files: `~/.config/opencode/plugins/claudiscobombulating/` (`tui.tsx`, `plugin.json`, `dance.ts`, `alerts.ts`, `assets/`). The install script asks for it when opencode is found.
 
 ## Install
 

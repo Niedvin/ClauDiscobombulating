@@ -93,8 +93,10 @@ function Copy-Part([string]$Src, [string]$From, [string]$To) {
 function Install-OpenCode {
   if (-not $PSCmdlet.ShouldProcess($OcDir, 'install opencode plugin')) { return }
   $src = Get-Source 'opencode/tui.tsx'
-  New-Item -ItemType Directory -Force $OcDir | Out-Null
+  New-Item -ItemType Directory -Force (Join-Path $OcDir 'assets') | Out-Null
   Copy-Part $src 'plugin/hooks/dance.ts' (Join-Path $OcDir 'dance.ts')
+  Copy-Part $src 'plugin/hooks/alerts.ts' (Join-Path $OcDir 'alerts.ts')
+  foreach ($f in 'cache-alert.mp3', 'icon.png', 'focus.cs') { Copy-Part $src "plugin/assets/$f" (Join-Path $OcDir "assets/$f") }
   Copy-Part $src 'opencode/tui.tsx' (Join-Path $OcDir 'tui.tsx')
   Copy-Part $src 'plugin/.claude-plugin/plugin.json' (Join-Path $OcDir 'plugin.json')
 }
