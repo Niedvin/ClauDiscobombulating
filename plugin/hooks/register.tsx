@@ -322,7 +322,7 @@ const PREF_DEFAULTS: Prefs = {
   limit: false,
   limitVol: 40,
   cacheVol: 40,
-  sounds: 'cats',
+  sounds: 'light',
 }
 const prefs = atom({ plugin: 'ClauDiscobombulating', key: 'prefs' } as const, PREF_DEFAULTS)
 const intro = atom({ plugin: 'ClauDiscobombulating', key: 'intro' } as const, 0)
@@ -980,7 +980,7 @@ const assetPath = ($: EngineInterface, name: string) => `${$.plugin.root.replace
 type Pack = keyof typeof UK.packs
 const PACK_DIRS: Record<Pack, string> = { cats: '', light: 'light/' }
 const PACKS = Object.keys(PACK_DIRS) as Pack[]
-const packOf = (name: string): Pack => PACKS.find(x => x === name) ?? 'cats'
+const packOf = (name: string): Pack => PACKS.find(x => x === name) ?? 'light'
 
 // a kind without its own file yet borrows the cache alert's sound — 2026-12-09
 async function soundFile($: EngineInterface, kind: Kind) {
