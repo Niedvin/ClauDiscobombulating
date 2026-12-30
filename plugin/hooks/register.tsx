@@ -2,7 +2,7 @@ import { atom, read, update } from 'claude-code'
 import type { AskOptions, Elements, EngineInterface, Hook, Register, RenderElement, Timer, TurnStepChunk } from 'claude-code'
 
 import type { AgentLive, Context, Counted, Draft, Limit, Live, Pending, Prefs, Timer as Alarm, Tree } from '../types'
-import { ALERT_PS, ALERT_SH, guessKind, isCompactNow, isLimit, judgePrompt, kindPrompt, parseKind, xml } from './alerts'
+import { ALERT_PS, ALERT_SH, endsAsking, guessKind, isCompactNow, isInterim, isLimit, judgePrompt, kindPrompt, parseKind, wakeOf, xml, type Wake } from './alerts'
 import type { Kind, TurnKind } from './alerts'
 import { DANCE_MS, REVEAL_MS, danceCells } from './dance'
 import type { Head } from './dance'
@@ -1044,15 +1044,19 @@ let stopTasks: { id: string; type: string; description: string; command?: string
 let hasCrons = false
 let failure = ''
 let lastRequest = ''
+let wake: Wake = 'user'
+let arrived: { text: string; wake: Wake }[] = []
 
 async function turnKind($: EngineInterface, answer: string): Promise<TurnKind> {
   if (!answer.trim()) return 'waiting'
   const rows = await read($, agents)
   if (stopTasks.some(t => !/^(?:shell|monitor)$/i.test(t.type) || !!rows[t.id] || AGENT_CLI.test(t.command ?? ''))) return 'waiting'
   const running = [...stopTasks.map(t => t.command || t.description), ...(hasCrons ? ['a scheduled wake-up of this session'] : [])]
-  // Haiku took every "shall I also…?" for a question, Sonnet none in 118 real answers — 2026-12-24
-  const r = await $.model.complete({ model: 'sonnet', effort: 'low', maxTokens: 1024, timeoutMs: 20000, prompt: kindPrompt(lastRequest, answer, running) }).catch(() => undefined)
-  return (r?.isAnswered ? parseKind(r.text) : undefined) ?? guessKind(answer, running.length)
+  const turn = { request: lastRequest, wake, answer, running }
+  if (endsAsking(answer)) return 'question'
+  if (isInterim(turn)) return 'waiting'
+  const r = await $.model.complete({ model: 'haiku', effort: 'medium', maxTokens: 4096, timeoutMs: 20000, prompt: kindPrompt(turn) }).catch(() => undefined)
+  return (r?.isAnswered ? parseKind(r.text) : undefined) ?? guessKind(turn)
 }
 
 type Room = { used: number; limit: number; canForce: boolean }
@@ -1160,7 +1164,7 @@ async function afterTurn($: EngineInterface, seq: number, reason: string, answer
   // the session turns idle a moment after the turn's end; busy past that = a background agent — 2026-12-09
   await $.clock.sleep(300)
   const status = (await $.session.info().catch(() => undefined))?.state?.status
-  await note($, `turn end: ${kind}${status ? ` (${status})` : ''}`)
+  await note($, `turn end: ${kind}, woken by ${wake}${status ? ` (${status})` : ''}`)
   if (seq !== turnSeq || isBusy || status === 'busy') return
   if (kind !== 'waiting') void ring($, kind === 'question' ? 'question' : 'done').catch(() => undefined)
   if (isSmart) await smartCompact($, seq, kind === 'waiting')
@@ -1364,7 +1368,7 @@ async function compactOnHaiku($: EngineInterface, instructions: string) {
     if (isSwitch) {
       await runInjected($, 'model', fam?.id ?? model).catch(() => undefined)
       // an older Claude Code reads `opus` as Opus 5.5: a session on 5.6 came back a version down — 2026-12-24
-      const back = await $.session.model().catch(() => model)
+      const back = await settledModel($, model).catch(() => model)
       if (back !== model) await runInjected($, 'model', model).catch(() => undefined)
       await update($, live, l => ({ ...l, model }))
     }
@@ -1755,6 +1759,16 @@ let injected = 0
 let stepEffort = ''
 let modelAfterTurn = false
 
+// headless, session.model() names the old model ≈25 ms after /model has answered — 2026-12-30
+async function settledModel($: EngineInterface, wanted: string) {
+  let model = await $.session.model()
+  for (let i = 0; i < 10 && modelIndex(model) !== modelIndex(wanted); i++) {
+    await $.clock.sleep(50)
+    model = await $.session.model()
+  }
+  return model
+}
+
 async function applyModel($: EngineInterface) {
   const p = await read($, pending)
   if (!p.model) return
@@ -1767,13 +1781,14 @@ async function applyModel($: EngineInterface) {
     try {
       const r = await runInjected($, 'model', p.model)
       const text = r.text ?? ''
-      if (!/Set model to|Kept model as/.test(text)) $.ui.toast(text.slice(0, 160) || `ClauDiscobombulating: /model ${p.model} failed`)
+      // a terminal runs /model as a panel and returns no text: a refusal stands in the transcript already — 2026-12-30
+      if (text && !/Set model to|Kept model as/.test(text)) $.ui.toast(text.slice(0, 160))
       await note($, `/model ${p.model} → ${text.slice(0, 90)}`)
     } catch (err) {
       $.ui.toast(`ClauDiscobombulating: /model ${p.model} failed`)
       await note($, `/model failed ${String(err)}`)
     }
-    const model = await $.session.model()
+    const model = await settledModel($, p.model)
     const flagged = ((await $.settings.read({ source: 'flag' })) as SavedSettings).effortLevel
     const effort = isLevel(flagged) ? flagged : await savedEffort($, model)
     await update($, live, l => ({ ...l, model, effort: effort || l.effort }))
@@ -2452,6 +2467,7 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     if (e.agentId) return next(e)
     isBusy = true
     turnSeq++
+    wake = arrived.findLast(x => x.text === e.text)?.wake ?? wake
     failure = ''
     turnId = e.turnId
     lastActive = await $.clock.now()
@@ -2641,7 +2657,12 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
   })
 
   on('prompt.submit', async ($, e, next) => {
-    if (e.origin?.kind !== 'task-notification' && e.text.trim()) lastRequest = e.text
+    if (e.text.trim()) {
+      const from = wakeOf(e.origin?.kind)
+      if (from === 'user') lastRequest = e.text
+      if (from === 'user' && e.turnId) wake = 'user'
+      arrived = [...arrived.slice(-9), { text: e.text, wake: from }]
+    }
     if (e.origin?.kind === 'task-notification') {
       // an orphan summary lists several stopped ids, the notification's own first — 2026-11-02
       for (const m of e.text.matchAll(/<task-id>([^<]+)<\/task-id>/g)) await finishAgent($, m[1]!.trim()).catch(() => undefined)
