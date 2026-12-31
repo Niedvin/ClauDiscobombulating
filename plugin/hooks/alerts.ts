@@ -155,12 +155,12 @@ export function judgePrompt({ used, limit, isMidTurn }: { used: number; limit: n
   const isNear = used >= limit * NEAR_LIMIT
   const compactWhen = isMidTurn
     ? `COMPACT when a step is closed (its change made, and checked or committed) and the next step opens other files or another problem, so it can start from a summary. The turn goes on right after. More steps ahead are no reason to wait.`
-    : `COMPACT when a piece of work is closed: the result is delivered, the change is made and checked or committed, and what comes next can start from a summary. An optional offer at the end, a small flaw you admitted, a check that could still be made, uncommitted files or work the user put off are no reason to wait. A long wait (an hour or more) with nothing half-done is a good moment too.`
+    : `COMPACT when a piece of work is closed: the result is delivered, the change is made and checked or committed, and what comes next can start from a summary. An offer at the end that asks nothing, a small flaw you admitted, a check that could still be made, uncommitted files or work the user put off are no reason to wait. A long wait (an hour or more) with nothing half-done is a good moment too.`
   const keepWhen = isMidTurn
     ? `KEEP when the details above are about to be used: a change is half made, a build or a test of it has not come back yet, a bug is still being chased, or what you have just read or measured is for the step you are on.`
     : `KEEP when the details above are about to be used: a change is half made, a bug is still being chased, a background job, a review or a subagent ends soon and you will act on its result, or a plan has steps in progress.
 
-KEEP too when your last message asks the user to choose, approve or do something and the next piece of work hangs on it, even if all so far is committed: their answer refers to what is above. A question that only offers something extra after a finished task does not count.`
+KEEP always when a question of yours still waits for the user, i.e. they have not written since you asked it, even if all so far is committed and even if it only offers something extra: they are about to answer, and the answer refers to what is above.`
   return `[Automatic check by the ClauDiscobombulating plugin. The user did not write this and does not see it. Pause the work: call no tools, continue nothing, only answer.]
 
 The context now holds ${kTokens(used)} tokens. At ${kTokens(limit)} Claude Code compacts it by force, at whatever point the work stands then. The user does not want to think about compacting: you pick the moment.
@@ -170,7 +170,7 @@ Compacting replaces everything above with a summary. Requests, decisions, file p
 ${compactWhen}
 
 ${keepWhen}
-${isNear ? '\nThe forced one is near now: an open question is no reason to wait, and any tidy point is better than none.\n' : ''}
+${isNear ? '\nThe forced one is near now: any tidy point is better than none, unless a question to the user is open.\n' : ''}
 Answer on one line: COMPACT or KEEP, a dash, and the reason in at most 10 words.`
 }
 

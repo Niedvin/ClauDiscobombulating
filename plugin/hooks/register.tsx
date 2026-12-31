@@ -1068,6 +1068,15 @@ let failure = ''
 let lastRequest = ''
 let wake: Wake = 'user'
 let arrived: { text: string; wake: Wake }[] = []
+// open until the person writes: a turn woken by a job in between does not close it — 2026-12-31
+let isAsked = false
+let dialogs = 0
+let replies = 0
+
+function onReply() {
+  isAsked = false
+  replies++
+}
 
 async function judgeTurn($: EngineInterface, answer: string): Promise<Verdict> {
   const sure = (kind: Verdict['kind']) => ({ kind, isSure: true })
@@ -1132,7 +1141,8 @@ async function smartCompact($: EngineInterface, seq: number, isWaiting: boolean)
   const room = await smartRoom($)
   if (!room || isJudging || (isWaiting && room.used - judgedAt < SMART_MILESTONE_TOKENS)) return
   if (!(await judge($, room, false))) return
-  if (seq !== turnSeq || isBusy || isCompacting || isCompactRun || !prefsCache.smart) return
+  if (seq !== turnSeq || isBusy || isCompacting || isCompactRun || isAsked || !prefsCache.smart) return
+  if ((await $.session.info().catch(() => undefined))?.state?.status === 'waiting') return
   // a draft in the prompt box is the next task on its way: it would wait out the compact — 2026-12-09
   const draftText = await $.prompt.read().then(b => b.text).catch(() => '')
   if (draftText.trim()) return
@@ -1146,14 +1156,14 @@ async function smartCompact($: EngineInterface, seq: number, isWaiting: boolean)
 }
 
 async function smartMidTurn($: EngineInterface) {
-  if (!prefsCache.smart || isJudging || forced || !isBusy) return
+  if (!prefsCache.smart || isJudging || forced || !isBusy || isAsked || dialogs) return
   // the fork sees calls up to the last request only: a step closed by this very call waits for the next one — 2026-12-24
   const isClosed = isMilestone
   const room = await smartRoom($)
   if (!room?.canForce || room.used < FORCED_FROM || isJudging) return
   if (room.used - judgedAt < (isClosed ? SMART_MILESTONE_TOKENS : SMART_BLIND_TOKENS)) return
   const seq = turnSeq
-  if (!(await judge($, room, true)) || seq !== turnSeq || !isBusy || forced || isCompacting || isCompactRun) return
+  if (!(await judge($, room, true)) || seq !== turnSeq || !isBusy || forced || isCompacting || isCompactRun || isAsked || dialogs) return
   // the window is the whole process's: a running subagent would be compacted with it — 2026-12-24
   if ((await $.agent.list().catch(() => [])).some(a => a.status === 'running')) return
   // $.session.compact refuses while a turn runs; a lowered window makes the engine compact before the next step — 2026-12-24
@@ -1171,6 +1181,9 @@ async function releaseWindow($: EngineInterface) {
 
 const MILESTONE_TOOL = /^(?:TodoWrite|TaskUpdate|.*__update_plan)$/
 const COMMIT = /\bgit\b[^\n;&|]*\bcommit\b/
+const DIALOG_TOOL = /^(?:AskUserQuestion|ExitPlanMode)$/
+// the desktop app shows this question in a box of its own, so the answer's text may hold none: 151 of 403 real calls — 2026-12-31
+const isBoxQuestion = (tool: string, ask: unknown) => /__wrap_up$/.test(tool) && typeof ask === 'string' && !!ask.trim()
 const isStepClosed = (tool: string, command: unknown) => MILESTONE_TOOL.test(tool) || (typeof command === 'string' && COMMIT.test(command))
 
 async function afterTurn($: EngineInterface, seq: number, reason: string, answer: string) {
@@ -1181,9 +1194,12 @@ async function afterTurn($: EngineInterface, seq: number, reason: string, answer
     if (seq === turnSeq) await ring($, isLimit(failure, answer) ? 'limit' : 'error')
     return
   }
+  const seen = replies
+  if (endsAsking(answer)) isAsked = true
   const isSmart = !!(await smartRoom($))
   if (!isSmart && ((!prefsCache.done && !prefsCache.question && !prefsCache.unsure) || !(await isAttended($)))) return
   const { kind, isSure } = await judgeTurn($, answer)
+  if (kind === 'question' && seen === replies) isAsked = true
   // the session turns idle a moment after the turn's end; busy past that = a background agent — 2026-12-09
   await $.clock.sleep(300)
   const status = (await $.session.info().catch(() => undefined))?.state?.status
@@ -1191,7 +1207,9 @@ async function afterTurn($: EngineInterface, seq: number, reason: string, answer
   if (seq !== turnSeq || isBusy || status === 'busy') return
   const sound = !isSure && prefsCache.unsure ? 'unsure' : kind === 'waiting' ? undefined : kind === 'question' ? 'question' : 'done'
   if (sound) void ring($, sound).catch(() => undefined)
-  if (isSmart) await smartCompact($, seq, kind === 'waiting' || !isSure)
+  if (!isSmart) return
+  if (isAsked) await note($, 'smart held: a question is open')
+  else await smartCompact($, seq, kind === 'waiting' || !isSure)
 }
 
 // the states that wait on the person's word; `dialog open` is a menu they opened themselves — 2026-12-09
@@ -2494,6 +2512,7 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     isBusy = true
     turnSeq++
     wake = arrived.findLast(x => x.text === e.text)?.wake ?? wake
+    if (wake === 'user') onReply()
     if (isToastUp && wake === 'user') void dropToast($)
     failure = ''
     turnId = e.turnId
@@ -2691,7 +2710,10 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     if (e.text.trim()) {
       const from = wakeOf(e.origin?.kind)
       if (from === 'user') lastRequest = e.text
-      if (from === 'user' && e.turnId) wake = 'user'
+      if (from === 'user' && e.turnId) {
+        wake = 'user'
+        onReply()
+      }
       arrived = [...arrived.slice(-9), { text: e.text, wake: from }]
     }
     if (e.origin?.kind === 'task-notification') {
@@ -2704,10 +2726,18 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
   on('tool.call', async ($, e, next) => {
     const id = e.agentId
     if (!id) {
+      const isDialog = DIALOG_TOOL.test(e.tool)
+      if (isBoxQuestion(e.tool, (e as { ask?: unknown }).ask)) isAsked = true
+      if (isDialog) dialogs++
+      if (isDialog || isAsked) await releaseWindow($).catch(() => undefined)
       void smartMidTurn($).catch(err => note($, `smart failed ${String(err)}`))
-      const r = await next(e)
-      if (isStepClosed(e.tool, (e as { command?: unknown }).command)) isMilestone = true
-      return r
+      try {
+        const r = await next(e)
+        if (isStepClosed(e.tool, (e as { command?: unknown }).command)) isMilestone = true
+        return r
+      } finally {
+        if (isDialog) dialogs--
+      }
     }
     if (!(await read($, agents))[id]) return next(e)
     const hint = toolHint(e as unknown as Record<string, unknown>)
