@@ -19,6 +19,8 @@ export type Prefs = {
   doneVol: number
   question: boolean
   questionVol: number
+  unsure: boolean
+  unsureVol: number
   error: boolean
   errorVol: number
   limit: boolean

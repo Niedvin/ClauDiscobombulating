@@ -2,8 +2,8 @@ import { atom, read, update } from 'claude-code'
 import type { AskOptions, Elements, EngineInterface, Hook, Register, RenderElement, Timer, TurnStepChunk } from 'claude-code'
 
 import type { AgentLive, Context, Counted, Draft, Limit, Live, Pending, Prefs, Timer as Alarm, Tree } from '../types'
-import { ALERT_PS, ALERT_SH, endsAsking, guessKind, isCompactNow, isInterim, isLimit, judgePrompt, kindPrompt, parseKind, wakeOf, xml, type Wake } from './alerts'
-import type { Kind, TurnKind } from './alerts'
+import { ALERT_PS, ALERT_SH, DROP_PS, endsAsking, guessVerdict, isCompactNow, isInterim, isLimit, judgePrompt, kindPrompt, parseVerdict, wakeOf, xml, type Wake } from './alerts'
+import type { Kind, Verdict } from './alerts'
 import { DANCE_MS, REVEAL_MS, danceCells } from './dance'
 import type { Head } from './dance'
 import { isShell, newWindow, relaunchArgv, relaunchScript, shq, splitWin } from './restart'
@@ -177,6 +177,7 @@ const UK = {
   grpAlerts: 'Сповіщення',
   setDone: 'Готово',
   setQuestion: 'Питання',
+  setUnsure: 'Зверни увагу',
   setError: 'Помилка',
   setLimit: 'Ліміт',
   setCacheVol: 'Cache miss',
@@ -190,6 +191,7 @@ const UK = {
   smartStep: 'Крок закінчено: smart compact, робота йде далі',
   ringDone: 'Готово',
   ringQuestion: 'Є питання',
+  ringUnsure: 'Зверни увагу',
   ringError: 'Помилка',
   ringLimit: 'Ліміт закінчився',
   introYes: 'Увімкнути',
@@ -256,6 +258,7 @@ const EN: typeof UK = {
   grpAlerts: 'Notifications',
   setDone: 'Done',
   setQuestion: 'Question',
+  setUnsure: 'Take a look',
   setError: 'Error',
   setLimit: 'Limit',
   setCacheVol: 'Cache miss',
@@ -269,6 +272,7 @@ const EN: typeof UK = {
   smartStep: 'Step finished: smart compact, the work goes on',
   ringDone: 'Done',
   ringQuestion: 'Question',
+  ringUnsure: 'Take a look',
   ringError: 'Error',
   ringLimit: 'Limit reached',
   introYes: 'Turn on',
@@ -317,6 +321,8 @@ const PREF_DEFAULTS: Prefs = {
   doneVol: 40,
   question: false,
   questionVol: 40,
+  unsure: false,
+  unsureVol: 40,
   error: false,
   errorVol: 40,
   limit: false,
@@ -990,17 +996,20 @@ async function soundFile($: EngineInterface, kind: Kind) {
 
 const winPath = (path: string) => path.replace(/\//g, '\\')
 
-// a toast's click lands on the desktop tab through the app's own link; a console has none, so focus.cs — 2026-12-10
-async function clickLink($: EngineInterface) {
-  const seen = isFull ? [] : await $.session.surfaces().catch(() => [])
-  return seen.some(x => x === 'desktop') ? `claude://resume?session=${await $.session.id()}` : ''
+// a console session the desktop app watches over Remote Control draws on both: its click belongs to the console — 2026-12-31
+async function desktopSession($: EngineInterface) {
+  const seen: readonly string[] = await $.session.surfaces().catch(() => [])
+  return seen.includes('desktop') && !seen.includes('terminal') ? $.session.id() : ''
 }
 
+let isToastUp = false
 // an empty body = the sound alone — 2026-12-10
 async function sendAlert($: EngineInterface, kind: Kind, volume: number, body: string) {
   const file = volume > 0 ? await soundFile($, kind) : ''
   if (!file && !body) return
   const title = body ? ALERT_TITLE : ''
+  const session = body ? await desktopSession($) : ''
+  if (body) isToastUp = true
   const isWin = (await $.env.get('OS').catch(() => undefined)) === 'Windows_NT'
   const env: Record<string, string> = isWin
     ? {
@@ -1011,12 +1020,13 @@ async function sendAlert($: EngineInterface, kind: Kind, volume: number, body: s
         PB_ICON: winPath(assetPath($, 'icon.png')),
         PB_FOCUS: winPath(assetPath($, 'focus.cs')),
         PB_EXE: winPath(`${await configDir($)}/mods/ClauDiscobombulating-focus.exe`),
-        PB_LINK: body ? xml(await clickLink($)) : '',
+        PB_SESSION: session,
+        PB_TAG: body ? await $.session.id() : '',
       }
     : {}
   const argv = isWin
     ? ['powershell.exe', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', ALERT_PS]
-    : ['sh', '-c', ALERT_SH, 'sh', file, String(volume), String(volume / 100), title, body, assetPath($, 'icon.png'), body ? await clickLink($) : '']
+    : ['sh', '-c', ALERT_SH, 'sh', file, String(volume), String(volume / 100), title, body, assetPath($, 'icon.png'), session ? `claude://resume?session=${session}` : '']
   const r = await $.process.run(argv, { env, timeoutMs: 20000 }).catch(err => note($, `alert failed ${String(err)}`))
   if (r?.exitCode) await note($, `alert exit ${r.exitCode} ${r.stderr.trim().slice(0, 200)}`)
 }
@@ -1030,13 +1040,25 @@ async function alertCache($: EngineInterface) {
 const isAttended = async ($: EngineInterface) => (await $.session.surfaces().catch(() => [])).length > 0
 
 let rungAt = 0
+let isAskToast = false
 async function ring($: EngineInterface, kind: Exclude<Kind, 'cache'>) {
   if (!prefsCache[kind] || !(await isAttended($))) return
   const now = await $.clock.now()
   if (now - rungAt < RING_GAP_MS) return
   rungAt = now
   await note($, `ring ${kind}`)
-  await sendAlert($, kind, prefsCache[`${kind}Vol`], { done: tr.ringDone, question: tr.ringQuestion, error: tr.ringError, limit: tr.ringLimit }[kind])
+  const seq = turnSeq
+  await sendAlert($, kind, prefsCache[`${kind}Vol`], { done: tr.ringDone, question: tr.ringQuestion, unsure: tr.ringUnsure, error: tr.ringError, limit: tr.ringLimit }[kind])
+  // answered while the toast was still on its way — 2026-12-31
+  if (seq !== turnSeq && isBusy && wake === 'user') await dropToast($)
+}
+
+// a question the person has answered stays in the notification centre and opens a session that moved on — 2026-12-31
+async function dropToast($: EngineInterface) {
+  isToastUp = false
+  isAskToast = false
+  if ((await $.env.get('OS').catch(() => undefined)) !== 'Windows_NT') return
+  await $.process.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', DROP_PS], { env: { PB_TAG: await $.session.id() }, timeoutMs: 10000 }).catch(() => undefined)
 }
 
 let turnSeq = 0
@@ -1047,16 +1069,17 @@ let lastRequest = ''
 let wake: Wake = 'user'
 let arrived: { text: string; wake: Wake }[] = []
 
-async function turnKind($: EngineInterface, answer: string): Promise<TurnKind> {
-  if (!answer.trim()) return 'waiting'
+async function judgeTurn($: EngineInterface, answer: string): Promise<Verdict> {
+  const sure = (kind: Verdict['kind']) => ({ kind, isSure: true })
+  if (!answer.trim()) return sure('waiting')
   const rows = await read($, agents)
-  if (stopTasks.some(t => !/^(?:shell|monitor)$/i.test(t.type) || !!rows[t.id] || AGENT_CLI.test(t.command ?? ''))) return 'waiting'
+  if (stopTasks.some(t => !/^(?:shell|monitor)$/i.test(t.type) || !!rows[t.id] || AGENT_CLI.test(t.command ?? ''))) return sure('waiting')
   const running = [...stopTasks.map(t => t.command || t.description), ...(hasCrons ? ['a scheduled wake-up of this session'] : [])]
   const turn = { request: lastRequest, wake, answer, running }
-  if (endsAsking(answer)) return 'question'
-  if (isInterim(turn)) return 'waiting'
+  if (endsAsking(answer)) return sure('question')
+  if (isInterim(turn)) return sure('waiting')
   const r = await $.model.complete({ model: 'haiku', effort: 'medium', maxTokens: 4096, timeoutMs: 20000, prompt: kindPrompt(turn) }).catch(() => undefined)
-  return (r?.isAnswered ? parseKind(r.text) : undefined) ?? guessKind(turn)
+  return (r?.isAnswered ? parseVerdict(r.text) : undefined) ?? guessVerdict(turn)
 }
 
 type Room = { used: number; limit: number; canForce: boolean }
@@ -1159,15 +1182,16 @@ async function afterTurn($: EngineInterface, seq: number, reason: string, answer
     return
   }
   const isSmart = !!(await smartRoom($))
-  if (!isSmart && ((!prefsCache.done && !prefsCache.question) || !(await isAttended($)))) return
-  const kind = await turnKind($, answer)
+  if (!isSmart && ((!prefsCache.done && !prefsCache.question && !prefsCache.unsure) || !(await isAttended($)))) return
+  const { kind, isSure } = await judgeTurn($, answer)
   // the session turns idle a moment after the turn's end; busy past that = a background agent — 2026-12-09
   await $.clock.sleep(300)
   const status = (await $.session.info().catch(() => undefined))?.state?.status
-  await note($, `turn end: ${kind}, woken by ${wake}${status ? ` (${status})` : ''}`)
+  await note($, `turn end: ${kind}${isSure ? '' : ' (unsure)'}, woken by ${wake}${status ? ` (${status})` : ''}`)
   if (seq !== turnSeq || isBusy || status === 'busy') return
-  if (kind !== 'waiting') void ring($, kind === 'question' ? 'question' : 'done').catch(() => undefined)
-  if (isSmart) await smartCompact($, seq, kind === 'waiting')
+  const sound = !isSure && prefsCache.unsure ? 'unsure' : kind === 'waiting' ? undefined : kind === 'question' ? 'question' : 'done'
+  if (sound) void ring($, sound).catch(() => undefined)
+  if (isSmart) await smartCompact($, seq, kind === 'waiting' || !isSure)
 }
 
 // the states that wait on the person's word; `dialog open` is a menu they opened themselves — 2026-12-09
@@ -1201,7 +1225,7 @@ async function answerIntro($: EngineInterface, step: number, isYes: boolean) {
     await update($, intro, () => 2)
     return
   }
-  await setPrefs($, { done: isYes, question: isYes, error: isYes, limit: isYes })
+  await setPrefs($, { done: isYes, question: isYes, unsure: isYes, error: isYes, limit: isYes })
   await finishIntro($)
 }
 
@@ -1384,9 +1408,9 @@ const checkEveryMs = (p: number) => (p >= 95 ? 1000 : p >= 90 ? 30000 : p >= 75 
 
 type BoolPref = { [K in keyof Prefs]: Prefs[K] extends boolean ? K : never }[keyof Prefs]
 type TokenPref = 'smartFrom' | 'missFrom'
-type VolumePref = 'doneVol' | 'questionVol' | 'errorVol' | 'limitVol' | 'cacheVol'
+type VolumePref = 'doneVol' | 'questionVol' | 'unsureVol' | 'errorVol' | 'limitVol' | 'cacheVol'
 
-const VOLUMES: VolumePref[] = ['doneVol', 'questionVol', 'errorVol', 'limitVol', 'cacheVol']
+const VOLUMES: VolumePref[] = ['doneVol', 'questionVol', 'unsureVol', 'errorVol', 'limitVol', 'cacheVol']
 const PREFS_EVERY_MS = 30000
 let prefsAt = 0
 let prefsSeq = 0
@@ -1396,7 +1420,7 @@ async function loadPrefs($: EngineInterface) {
   const got: Record<string, unknown> = {}
   for (const [key, plain] of Object.entries(PREF_DEFAULTS)) {
     const v = await $.store.get(key).catch(() => undefined)
-    const fallback = key === 'limit' ? got.error : plain
+    const fallback = key === 'limit' ? got.error : key === 'unsure' ? got.done : key === 'unsureVol' ? got.doneVol : plain
     got[key] = typeof v === typeof fallback ? v : fallback
   }
   // a press that landed during the reads is newer than they are — 2026-12-09
@@ -1461,6 +1485,7 @@ function settingGroups($: EngineInterface, p: Prefs): SettingGroup[] {
       rows: [
         { ...flip('done', tr.setDone), ...volume('doneVol', 'done') },
         { ...flip('question', tr.setQuestion), ...volume('questionVol', 'question') },
+        { ...flip('unsure', tr.setUnsure), ...volume('unsureVol', 'unsure') },
         { ...flip('error', tr.setError), ...volume('errorVol', 'error') },
         { ...flip('limit', tr.setLimit), ...volume('limitVol', 'limit') },
         { id: 'cacheVol', label: tr.setCacheVol, ...volume('cacheVol', 'cache') },
@@ -2408,7 +2433,8 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
 
   on('session.attach', async ($, e, next) => {
     const r = await next(e)
-    if (e.surface === 'desktop') {
+    const seen: readonly string[] = await $.session.surfaces().catch(() => [])
+    if (e.surface === 'desktop' && !seen.includes('terminal')) {
       isFull = false
       await update($, full, () => false)
     } else await enableFull($, `attach surface=${e.surface}`).catch(err => note($, `attach failed ${String(err)}`))
@@ -2468,6 +2494,7 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     isBusy = true
     turnSeq++
     wake = arrived.findLast(x => x.text === e.text)?.wake ?? wake
+    if (isToastUp && wake === 'user') void dropToast($)
     failure = ''
     turnId = e.turnId
     lastActive = await $.clock.now()
@@ -2532,9 +2559,13 @@ let paneRows = { timer: [-1, -1], model: [-1, -1], effort: [-1, -1], tree: [-1, 
     if (e.status === 'waiting' && !asking && ASKS.has(why)) {
       // a prompt a hook or the desktop app answers by itself is gone by then — 2026-12-24
       $.clock.after(ASK_SETTLE_MS, () => {
-        if (seq === waitSeq) void ring($, 'question').catch(() => undefined)
+        if (seq !== waitSeq) return
+        isAskToast = true
+        void ring($, 'question')
+          .then(() => (seq !== waitSeq && isBusy ? dropToast($) : undefined))
+          .catch(() => undefined)
       })
-    }
+    } else if (isAskToast && e.status !== 'waiting') void dropToast($)
     return next(e)
   })
 
