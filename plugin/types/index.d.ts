@@ -1,7 +1,7 @@
 export type Limit = { kind: string; percentUsed: number; resetsAt?: string }
 export type Live = { model: string; effort: string }
 export type Pending = { model: string; effort: string }
-export type AgentLive = { model: string; effort: string; line: string; cli?: string; log?: string; detached?: boolean; done?: number; frame?: number; born?: number }
+export type AgentLive = { model: string; effort: string; line: string; cli?: string; log?: string; ask?: string; dir?: string; detached?: boolean; done?: number; frame?: number; born?: number }
 export type Timer = { at: number; text: string }
 export type Draft = { h: number; m: number; isSet: boolean }
 export type Context = { tokens: number; window: number; percent: number; isGuess?: boolean }
@@ -27,6 +27,7 @@ export type Prefs = {
   limitVol: number
   cacheVol: number
   sounds: string
+  freeSize: boolean
 }
 
 declare module 'claude-code' {

@@ -62,3 +62,26 @@ test('terminal: a refused widen is tried a capped number of times', { timeoutMs:
   const seen = runs.map(r => r.env?.CDB_WIDEN)
   expect(seen).toEqual(['144', '144', '144'])
 })
+
+test('terminal: with any window size allowed nothing grows, and the switch sits in the settings', { timeoutMs: 30000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const runs: { env?: Record<string, string> }[] = []
+  const store: Record<string, unknown> = { freeSize: true }
+  setup(on, [{ id: 'ClauDiscobombulating', isPlaced: false, isShown: false }], runs)
+  on('store.get', (_$: any, e: any) => ({ value: store[e.key] }))
+  on('store.set', (_$: any, e: any) => {
+    store[e.key] = e.value
+    return { value: undefined }
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(3000)
+  expect(runs.length).toBe(0)
+  const props = { title: 't', isFocused: false, bodyColumns: 38, placement: 'dock', scroll: { offset: 0, bodyRows: 40 }, view: {} } as const
+  const pane = await $.ui.mount({ plugin: 'ClauDiscobombulating', surface: 'terminal', component: 'Pane', requestId: 'ClauDiscobombulating', props })
+  await pane.press({ key: 'gear' })
+  expect(JSON.stringify(await pane.drawn())).toMatch(/Довільний розмір вікна *● увімк/)
+  await pane.press({ key: 'freeSize' })
+  expect(store.freeSize).toBe(false)
+  await clock.advance(3000)
+  expect(runs.length).toBe(1)
+})

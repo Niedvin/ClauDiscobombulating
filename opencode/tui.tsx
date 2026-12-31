@@ -54,6 +54,7 @@ const WIDEN_MAX = 200
 const WIDEN_TRIES = 5
 const WIDEN_EVERY_MS = 3000
 const SEEN_FRESH_MS = 4000
+const GROW_ROWS_MAX = 50
 
 const UK = {
   defaultText: "продовжуй",
@@ -87,6 +88,7 @@ const UK = {
   settings: "Налаштування",
   setUpdateNotify: "Сповіщення про версії",
   setSilentUpdate: "Тихе оновлення",
+  setFreeSize: "Довільний розмір вікна",
   back: "← назад",
   on: "увімк",
   off: "вимк",
@@ -124,6 +126,7 @@ const EN: typeof UK = {
   settings: "Settings",
   setUpdateNotify: "Version notifications",
   setSilentUpdate: "Silent update",
+  setFreeSize: "Allow any window size",
   back: "← back",
   on: "on",
   off: "off",
@@ -275,7 +278,7 @@ function setup(context: Ctx) {
   const [mem, setMem] = context.storage.memory("state", {
     initial: { timer: { at: 0, text: "", sessionID: "" }, draft: { h: 0, m: 0, isSet: false }, latest: "", dir: "" },
   })
-  const [prefs, setPrefs] = context.storage.store("prefs", { initial: { updateNotify: true, silentUpdate: false } })
+  const [prefs, setPrefs] = context.storage.store("prefs", { initial: { updateNotify: true, silentUpdate: false, freeSize: false } })
   const [showSettings, setShowSettings] = createSignal(false)
   const hasUpdate = () => !!mem.latest && newerThan(mem.latest, version) && prefs.updateNotify && !prefs.silentUpdate
 
@@ -593,11 +596,19 @@ function setup(context: Ctx) {
   let polled = 0
   let seenAt = Date.now()
   let triedAt = 0
-  let triedCols = -1
+  let triedSize = ""
   let tries = 0
   // opentui's own view of the terminal beats process.stdout, which bun may leave undefined — 2026-10-12
   let termCols = process.stdout.columns ?? 0
   let termRows = process.stdout.rows ?? 30
+  // rows the drawn panel lacks: a short window squeezed its boxes to bare borders — 2026-12-31
+  let missingRows = () => 0
+  function watchRows(missing: () => number) {
+    onMount(() => (missingRows = missing))
+    onCleanup(() => {
+      if (missingRows === missing) missingRows = () => 0
+    })
+  }
   function tick() {
     const t = Date.now()
     setNow(t)
@@ -615,18 +626,21 @@ function setup(context: Ctx) {
     }
     const cols = termCols
     // a terminal takes a resize only from the app's own stdout, and only the panel proves it landed — 2026-10-12
-    if (cols !== triedCols) {
-      triedCols = cols
+    const size = `${cols}x${termRows}`
+    if (size !== triedSize) {
+      triedSize = size
       tries = 0
     }
     try {
       const route = ui.router.current()?.type
-      const wantsPanel = route === "home" || route === "session"
-      if (wantsPanel && cols > 0 && cols < WIDEN_MAX && t - seenAt > SEEN_FRESH_MS && tries < WIDEN_TRIES && t - triedAt >= WIDEN_EVERY_MS) {
+      const wantsPanel = !prefs.freeSize && (route === "home" || route === "session")
+      const isNarrow = cols < WIDEN_MAX && t - seenAt > SEEN_FRESH_MS
+      const rows = Math.max(termRows, Math.min(GROW_ROWS_MAX, termRows + (danceAt() ? 0 : missingRows())))
+      if (wantsPanel && cols > 0 && (isNarrow || rows > termRows) && tries < WIDEN_TRIES && t - triedAt >= WIDEN_EVERY_MS) {
         tries++
         triedAt = t
-        const target = Math.min(WIDEN_MAX, Math.max(cols + WIDEN_STEP, SIDEBAR_FROM + 2))
-        process.stdout.write(`\x1b[8;${termRows};${target}t`)
+        const target = isNarrow ? Math.min(WIDEN_MAX, Math.max(cols + WIDEN_STEP, SIDEBAR_FROM + 2)) : cols
+        process.stdout.write(`\x1b[8;${rows};${target}t`)
       }
     } catch {}
   }
@@ -748,27 +762,30 @@ function setup(context: Ctx) {
     const pillW = () => Math.max(1, Math.min(Math.max(cells(pillText()), cells(countdown())) + 4, timerW() - 4 - 17 - 2))
     const centre = (s: string, w: number) => fit(" ".repeat(Math.max(0, Math.floor((w - cells(s)) / 2))) + s, w)
     // the sidebar slot is scrollbox content: the root needs a height before a flex spacer can grow — 2026-11-03
-    function measure() {
+    function freeRows() {
       const el = rootEl
-      if (!el) return
-      setWidth(el.width)
-      if (agentCount() === 0) return setFill(0)
-      let parent: Renderable | null = el.parent
+      let parent: Renderable | null = el?.parent ?? null
       while (parent && !("scrollHeight" in parent)) parent = parent.parent
-      if (!parent) return setFill(0)
+      if (!el || !parent) return 0
       const pane = parent as Renderable & { screenY: number; height: number; scrollTop?: number }
       const natural = el.height - (spacerEl?.height ?? 0)
       // scroll offset cancels out: pin to the content bottom, not the visibly scrolled one — 2026-11-03
       const top = el.screenY - pane.screenY + (pane.scrollTop ?? 0)
-      setFill(Math.max(0, pane.height - top - natural))
+      return pane.height - top - natural
     }
+    function measure() {
+      if (!rootEl) return
+      setWidth(rootEl.width)
+      setFill(agentCount() === 0 ? 0 : Math.max(0, freeRows()))
+    }
+    if (p.sessionID) watchRows(() => (agentCount() > 0 ? 0 : -freeRows()))
     createEffect(() => {
       agentCount()
       dims().height
       measure()
     })
     return (
-      <box ref={r => (rootEl = r)} onSizeChange={measure} minHeight={fill() || undefined} gap={1}>
+      <box ref={r => (rootEl = r)} onSizeChange={measure} minHeight={fill() || undefined} flexShrink={0} gap={1}>
         <Show when={!danceAt()} fallback={<Stage width={timerW()} height={Math.max(STAGE_MIN_ROWS, Math.min(60, stageRows))} />}>
           <box border borderStyle="rounded" borderColor={hues[0]} alignItems="center">
             <box flexDirection="row" paddingRight={4}>
@@ -1071,6 +1088,7 @@ function setup(context: Ctx) {
       <box border borderStyle="rounded" borderColor={theme.border.base} title={` ${tr().settings} `} titleColor={theme.text.muted}>
         {row(() => tr().setUpdateNotify, () => prefs.updateNotify, () => void setPrefs(d => void (d.updateNotify = !d.updateNotify)))}
         {row(() => tr().setSilentUpdate, () => prefs.silentUpdate, () => void setPrefs(d => void (d.silentUpdate = !d.silentUpdate)))}
+        {row(() => tr().setFreeSize, () => prefs.freeSize, () => void setPrefs(d => void (d.freeSize = !d.freeSize)))}
         <box
           paddingX={1}
           backgroundColor={backLit() ? theme.text.muted : undefined}
@@ -1339,6 +1357,9 @@ function setup(context: Ctx) {
   function Beside() {
     let el: Renderable | undefined
     let host: Renderable | null = null
+    let top: Renderable | undefined
+    let bottom: Renderable | undefined
+    watchRows(() => (top?.height ?? 0) + (bottom?.height ?? 0) + 2 - termRows)
     onMount(() => {
       host = el?.parent ?? null
       if (host) host.flexDirection = "row"
@@ -1358,9 +1379,13 @@ function setup(context: Ctx) {
         paddingLeft={2}
         paddingRight={3}
       >
-        <Section />
+        <box ref={r => (top = r)} flexShrink={0}>
+          <Section />
+        </box>
         <box flexGrow={1} />
-        <Limits />
+        <box ref={r => (bottom = r)} flexShrink={0}>
+          <Limits />
+        </box>
       </box>
     )
   }

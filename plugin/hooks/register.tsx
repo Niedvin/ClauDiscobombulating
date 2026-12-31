@@ -187,6 +187,8 @@ const UK = {
   grpUpdate: 'Оновлення',
   setUpdateNotify: 'Сповіщення про версії',
   setSilentUpdate: 'Тихе оновлення',
+  grpWindow: 'Вікно',
+  setFreeSize: 'Довільний розмір вікна',
   smartCompact: 'Задача закінчена: smart compact',
   smartStep: 'Крок закінчено: smart compact, робота йде далі',
   ringDone: 'Готово',
@@ -268,6 +270,8 @@ const EN: typeof UK = {
   grpUpdate: 'Updates',
   setUpdateNotify: 'Version notifications',
   setSilentUpdate: 'Silent update',
+  grpWindow: 'Window',
+  setFreeSize: 'Allow any window size',
   smartCompact: 'Task finished: smart compact',
   smartStep: 'Step finished: smart compact, the work goes on',
   ringDone: 'Done',
@@ -329,6 +333,7 @@ const PREF_DEFAULTS: Prefs = {
   limitVol: 40,
   cacheVol: 40,
   sounds: 'light',
+  freeSize: false,
 }
 const prefs = atom({ plugin: 'ClauDiscobombulating', key: 'prefs' } as const, PREF_DEFAULTS)
 const intro = atom({ plugin: 'ClauDiscobombulating', key: 'intro' } as const, 0)
@@ -614,6 +619,10 @@ const TAIL_MS = 3000
 const DETACH = /(?<![>&|])&(?![&>\d])|\bStart-Process\b|\bstart\s+\/b\b/i
 const DETACHED_IDLE_MS = 10 * 60_000
 
+const PROMPT_FILE = /(?:\bcat|<)\s*(?:"([^"]+)"|'([^']+)'|([^\s"'|;&()<>]+))/g
+const PROMPT_FILE_MAX = 200_000
+const letters = (s: string) => s.replace(/[^\p{L}\p{N}]+/gu, '')
+
 async function trackShell($: EngineInterface, id: string, command: string, detached = false) {
   const quoted: string[] = []
   // quoted text and heredocs are prompts: a `>` or a CLI name inside them is prose — 2026-10-29
@@ -643,29 +652,33 @@ async function trackShell($: EngineInterface, id: string, command: string, detac
   let effort = variant || tail?.[1] || unq(em?.[1] ?? em?.[2] ?? '')
   // only the redirect after the CLI is its log: `git status > pre.txt && opencode … > run.log` — 2026-11-02
   let log = unq(OUT_FILE.exec(bare.slice(hit!.index))?.[1] ?? '')
-  if (log) {
-    const home = (await homeDir($).catch(() => undefined)) || '~'
-    const env: Record<string, string | undefined> = {
-      TEMP: await $.env.get('TEMP').catch(() => undefined),
-      TMP: await $.env.get('TMP').catch(() => undefined),
-      LOCALAPPDATA: await $.env.get('LOCALAPPDATA').catch(() => undefined),
-      APPDATA: await $.env.get('APPDATA').catch(() => undefined),
-      HOME: home,
-      USERPROFILE: home,
-    }
-    const names = [...new Set([...log.matchAll(/\$\{?(\w+)\}?/g)].map(m => m[1]!))]
-    for (const n of names) {
-      const v = vars[n] ?? env[n] ?? ''
-      log = log.replace(new RegExp(`\\$\\{?${n}\\}?(?!\\w)`, 'g'), v)
-    }
-    log = log.replace(/^~(?=[\\/])/, home).replace(/^\/([a-zA-Z])\//, (_, d: string) => `${d.toUpperCase()}:/`)
-    // the path ends at the `;` too: `cd "/e/Moto G72/…"; opencode …` kept it as `…obdass;/generated/…` — 2026-11-02
-    const cd = /(?:^|[;&]\s*)cd\s+([^\s;&|)]+)/.exec(bare)?.[1]
-    if (!/^([a-zA-Z]:)?[\\/]/.test(log) && cd) log = `${unq(cd).replace(/^\/([a-zA-Z])\//, (_, d: string) => `${d.toUpperCase()}:/`)}/${log}`
+  const home = (await homeDir($).catch(() => undefined)) || '~'
+  const env: Record<string, string | undefined> = {
+    TEMP: await $.env.get('TEMP').catch(() => undefined),
+    TMP: await $.env.get('TMP').catch(() => undefined),
+    LOCALAPPDATA: await $.env.get('LOCALAPPDATA').catch(() => undefined),
+    APPDATA: await $.env.get('APPDATA').catch(() => undefined),
+    HOME: home,
+    USERPROFILE: home,
   }
+  const drive = (p: string) => p.replace(/^\/([a-zA-Z])\//, (_, d: string) => `${d.toUpperCase()}:/`)
+  const expand = (p: string) => drive(p.replace(/\$(?:\{(\w+)\}|(\w+))/g, (_, a, b) => vars[a ?? b] ?? env[a ?? b] ?? '').replace(/^~(?=[\\/]|$)/, home))
+  // the path ends at the `;` too: `cd "/e/Moto G72/…"; opencode …` kept it as `…obdass;/generated/…` — 2026-11-02
+  const cd = expand(unq(/(?:^|[;&]\s*)cd\s+([^\s;&|)]+)/.exec(bare)?.[1] ?? ''))
+  const full = (p: string) => (/^([a-zA-Z]:)?[\\/]/.test(p) || !cd ? p : `${cd}/${p}`)
+  if (log) log = full(expand(log))
   if (detached && !log) return
   const born = await $.clock.now()
   let model = path ? (path.split('/').pop() ?? path) : ''
+  let ask: string | undefined
+  if (/^(?:agy|antigravity)$/.test(cli) && !/--output-format[\s=]+stream-json/.test(own)) {
+    ask = command
+    for (const m of command.matchAll(PROMPT_FILE)) {
+      const file = m[1] ?? m[2] ?? m[3]!
+      if (!file.startsWith('/dev/')) ask += (await $.fs.read(full(expand(file))).catch(() => '')).slice(0, PROMPT_FILE_MAX)
+    }
+    ask = letters(ask)
+  }
   // the log's last line shows at once, not after the 3 s tail tick — 2026-11-06
   let line = `✧ ${tr.subStart}`
   if (log) {
@@ -684,7 +697,7 @@ async function trackShell($: EngineInterface, id: string, command: string, detac
     model = model.slice(0, named.index)
     effort ||= named[1]!
   }
-  await update($, agents, a => ({ ...a, [id]: { model, effort, line, cli, log, born, ...(detached ? { detached } : {}) } }))
+  await update($, agents, a => ({ ...a, [id]: { model, effort, line, cli, log, born, ...(ask ? { ask, dir: cd } : {}), ...(detached ? { detached } : {}) } }))
   kickGrow($)
 }
 
@@ -736,6 +749,88 @@ function jsonLine(s: string): { line: string; model: string } {
   walk(ev, 0)
   const first = text.trim().split(/\r?\n/).find(l => l.trim()) ?? ''
   return { line: tool ? `⚙ ${tool.split(/\s/)[0]}` : first ? `✎ ${first.trim()}` : '', model }
+}
+
+// `agy -p` prints only its final answer; its steps go to ~/.gemini/antigravity-cli/brain/<conversation>/ — 2026-12-31
+const AGY_CHAT = /[\\/]\.system_generated[\\/]logs[\\/]transcript\.jsonl$/
+const AGY_EARLY_MS = 5000
+const AGY_ALONE_MS = 15000
+const AGY_NEAR_MS = 30000
+
+// agy names its logs by local start time — 2026-12-31
+function agyLogName(ms: number) {
+  const d = new Date(ms)
+  const [mo, da, h, mi, s] = [d.getMonth() + 1, d.getDate(), d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0'))
+  return `cli-${d.getFullYear()}${mo}${da}_${h}${mi}${s}.log`
+}
+
+async function agyChat($: EngineInterface, a: AgentLive, now: number, taken: Set<string>) {
+  const root = `${await homeDir($)}/.gemini/antigravity-cli`
+  const born = a.born ?? now
+  const from = agyLogName(born - AGY_EARLY_MS)
+  const near = agyLogName(born + AGY_NEAR_MS)
+  const slash = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
+  const dir = slash(a.dir || (await $.session.cwd().catch(() => '')))
+  let best = { chat: '', size: 0 }
+  const alone: string[] = []
+  for (const f of await $.fs.list(`${root}/log`).catch(() => [])) {
+    if (!/^cli-\d{8}_\d{6}\.log$/.test(f.name) || f.name < from) continue
+    const head = await $.fs.read(`${root}/log/${f.name}`).catch(() => '')
+    const cid = /Print mode: conversation=([\w-]+)/.exec(head)?.[1]
+    const chat = `${root}/brain/${cid}/.system_generated/logs/transcript.jsonl`
+    if (!cid || taken.has(chat)) continue
+    const first = (await $.fs.read(chat).catch(() => '')).split('\n', 1)[0]!
+    let said = ''
+    try {
+      said = String((JSON.parse(first) as { content?: unknown }).content ?? '')
+    } catch {
+      continue
+    }
+    const prompt = letters(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/.exec(said)?.[1] ?? said)
+    if (prompt.length > best.size && a.ask!.includes(prompt)) best = { chat, size: prompt.length }
+    if (f.name <= near && slash(/workspaceDirs=\[([^\]]*)\]/.exec(head)?.[1] ?? '') === dir) alone.push(chat)
+  }
+  // a prompt the command does not spell out (`-p "$(make-spec)"`): the only run started there, once its siblings are matched — 2026-12-31
+  return best.chat || (now - born >= AGY_ALONE_MS && alone.length === 1 ? alone[0]! : '')
+}
+
+function agyLine(text: string) {
+  type Step = { type?: string; model?: string; content?: string; thinking?: string; tool_calls?: { name?: string; args?: Record<string, unknown> }[] }
+  const lines = text.split('\n')
+  for (let k = lines.length - 1; k >= 0; k--) {
+    if (!lines[k]!.includes('"PLANNER_RESPONSE"')) continue
+    let o: Step
+    try {
+      o = JSON.parse(lines[k]!) as Step
+    } catch {
+      continue
+    }
+    if (o.type !== 'PLANNER_RESPONSE') continue
+    const model = o.model ?? ''
+    const first = (s?: string) => s?.split('\n').find(l => l.trim())?.trim()
+    const call = o.tool_calls?.at(-1)
+    if (call?.name) {
+      // every argument is JSON inside a string: `"Path": "\"/a/b\""` — 2026-12-31
+      const arg = (name: string) => {
+        const v = call.args?.[name]
+        try {
+          return typeof v === 'string' ? JSON.parse(v) as unknown : v
+        } catch {
+          return v
+        }
+      }
+      const hint = toolHint({
+        path: arg('Path') ?? arg('AbsolutePath') ?? arg('TargetFile'),
+        command: arg('toolSummary') ?? arg('CommandLine'),
+        query: arg('query') ?? arg('ToolName') ?? arg('Action'),
+      })
+      return { line: `⚙ ${call.name} ${hint}`.trimEnd(), model }
+    }
+    const said = first(o.content)
+    const thought = first(o.thinking)
+    if (said || thought) return { line: said ? `✎ ${said}` : `✧ ${thought}`, model }
+  }
+  return { line: `✧ ${tr.subThink}`, model: '' }
 }
 
 function lastLine(text: string) {
@@ -798,9 +893,17 @@ async function tailShells($: EngineInterface) {
         outputTried.delete(id)
       }
     }
+    const taken = new Set(Object.values(all).map(a => a.log ?? ''))
     for (const [id, a] of Object.entries(all)) {
       if (!a.cli || a.done) continue
       let log = a.log
+      if (a.ask && (now - (a.born ?? 0) < 60_000 || Math.floor(now / TAIL_MS) % 5 === 0)) {
+        const chat = await agyChat($, a, now, taken).catch(() => '')
+        if (chat) {
+          taken.add(chat)
+          log = chat
+        }
+      }
       if (!log && now - (outputTried.get(id) ?? 0) >= OUTPUT_RETRY_MS) {
         outputTried.set(id, now)
         log = await taskOutput($, id).catch(() => '')
@@ -815,10 +918,11 @@ async function tailShells($: EngineInterface) {
       if (stamp && tailSeen.get(id) === stamp && log === a.log) continue
       if (stamp) tailSeen.set(id, stamp)
       const text = await $.fs.read(log).catch(() => '')
-      const got = lastLine(text)
+      const isChat = AGY_CHAT.test(log)
+      const got = isChat ? agyLine(text) : lastLine(text)
       const line = got.line || a.line
       const model = a.model || got.model
-      if (line !== a.line || model !== a.model || log !== a.log) await patchAgent($, id, { line, model, log })
+      if (line !== a.line || model !== a.model || log !== a.log) await patchAgent($, id, { line, model, log, ...(isChat ? { ask: undefined } : {}) })
     }
   } finally {
     tailing = false
@@ -855,7 +959,7 @@ async function widenConsole($: EngineInterface) {
 const isShort = () => view.rows > 0 && view.rows < FIT_ROWS
 
 async function fitPane($: EngineInterface): Promise<boolean> {
-  if (!isFull) return false
+  if (!isFull || prefsCache.freeSize) return false
   const size = `${view.columns}x${view.rows}`
   if (size !== growFor) {
     growFor = size
@@ -1512,6 +1616,7 @@ function settingGroups($: EngineInterface, p: Prefs): SettingGroup[] {
       ],
     },
     { id: 'update', title: tr.grpUpdate, rows: [flip('updateNotify', tr.setUpdateNotify), flip('silentUpdate', tr.setSilentUpdate)] },
+    ...(isFull ? [{ id: 'window', title: tr.grpWindow, rows: [flip('freeSize', tr.setFreeSize)] }] : []),
   ]
 }
 

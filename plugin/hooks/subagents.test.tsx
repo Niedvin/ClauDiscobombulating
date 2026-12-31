@@ -261,3 +261,62 @@ test('pane: TaskStop drops the shell row at once, with no task-notification', { 
   expect(await text()).not.toContain('opencode · deepseek-v4.1-flash')
   expect(await text()).not.toContain('Субагенти')
 })
+
+test('pane: a quiet agy run shows the steps of its own transcript', { timeoutMs: 20000 }, async ($, on) => {
+  const clock = mock.clock(on, { now: 1_000_000 })
+  const two = (n: number) => String(n).padStart(2, '0')
+  const at = (ms: number) => {
+    const d = new Date(ms)
+    return `cli-${d.getFullYear()}${two(d.getMonth() + 1)}${two(d.getDate())}_${two(d.getHours())}${two(d.getMinutes())}${two(d.getSeconds())}.log`
+  }
+  const root = '/home/u/.gemini/antigravity-cli'
+  const chat = (id: string) => `${root}/brain/${id}/.system_generated/logs/transcript.jsonl`
+  const ask = (text: string) => `${JSON.stringify({ step_index: 0, type: 'USER_INPUT', content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>` })}\n`
+  const step = (o: Record<string, unknown>) => `${JSON.stringify({ type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-helium-high', ...o })}\n`
+  const started = (id: string) => `workspaceDirs=[/work] appDataDir=x\nPrint mode: conversation=${id}, sending message\n`
+  const files: Record<string, string> = {
+    '/work/two.md': 'check the "second" part',
+    [`${root}/log/${at(400_000)}`]: started('c-old'),
+    [`${root}/log/${at(1_001_000)}`]: started('c-two'),
+    [`${root}/log/${at(1_002_000)}`]: started('c-one'),
+    [chat('c-old')]: ask('fix the "first" part') + step({ content: 'old-run' }),
+    [chat('c-one')]: ask('fix the "first" part') + step({ thinking: 'x', tool_calls: [{ name: 'read_file', args: { Path: '"/work/src/one.ts"' } }] }),
+    [chat('c-two')]: ask('check the "second" part') + step({ tool_calls: [{ name: 'run_command', args: { CommandLine: '"npm test"', toolSummary: '"Run tests"' } }] }) + `${JSON.stringify({ type: 'GENERIC', status: 'DONE', content: 'raw-output' })}\n`,
+  }
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('settings.read', () => ({ value: {} }))
+  on('session.usage', () => ({ value: { startedAt: 0, context: { window: 1 }, rateLimits: [] } }))
+  on('env.get', (_$: any, e: any) => ({ value: e.name === 'CLAUDISCOBOMBULATING_LANG' ? 'uk' : e.name === 'HOME' ? '/home/u' : undefined }))
+  on('tool.register', (_$, e) => ({ value: { tool: e.name } }))
+  on('command.register', (_$, e) => ({ value: { command: e.name } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('ui.panes', () => ({ value: [] }))
+  on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('agent.list', () => ({ value: [] }))
+  const key = (p: unknown) => Object.keys(files).find(f => clean(p).endsWith(f))
+  on('fs.read', (_$: any, e: any, next: any) => (key(e.path) ? { value: files[key(e.path)!] } : next(e)))
+  on('fs.stat', (_$: any, e: any, next: any) => (key(e.path) ? { value: { kind: 'file', size: files[key(e.path)!]!.length, mtimeMs: 1 } } : next(e)))
+  on('fs.list', (_$: any, e: any, next: any) =>
+    clean(e.path).endsWith(`${root}/log`)
+      ? { value: Object.keys(files).filter(f => f.startsWith(`${root}/log/`)).map(f => ({ name: f.split('/').pop()!, kind: 'file' })) }
+      : next(e))
+  let n = 0
+  on('tool.call', () => ({ result: { backgroundTaskId: `bg${++n}` } }))
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  const pane = await $.ui.mount({ plugin: 'ClauDiscobombulating', surface: 'terminal', component: 'Pane', requestId: 'ClauDiscobombulating', props: PANE_PROPS })
+  const text = async () => JSON.stringify(await pane.drawn())
+
+  await toolCall($, { tool: 'Bash', command: 'cd /work && agy -p "fix the \\"first\\" part" --model gemini-helium-high </dev/null' })
+  await toolCall($, { tool: 'Bash', command: 'cd /work && agy -p "$(cat two.md)" --model gemini-helium-high </dev/null > run.log 2>&1' })
+  await clock.advance(7000)
+  await new Promise(r => setTimeout(r, 50))
+  expect(await text()).toContain('⚙ read_file one.ts')
+  expect(await text()).toContain('⚙ run_command Run tests')
+  expect(await text()).not.toContain('old-run')
+  expect(await text()).not.toContain('стартує')
+
+  files[chat('c-one')] += step({ content: 'all-fixed\nmore' })
+  await clock.advance(4000)
+  await new Promise(r => setTimeout(r, 50))
+  expect(await text()).toContain('✎ all-fixed')
+})
