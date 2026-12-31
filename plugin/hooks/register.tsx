@@ -6,7 +6,7 @@ import { ALERT_PS, ALERT_SH, DROP_PS, endsAsking, guessVerdict, isCompactNow, is
 import type { Kind, Verdict } from './alerts'
 import { DANCE_MS, REVEAL_MS, danceCells } from './dance'
 import type { Head } from './dance'
-import { isShell, newWindow, relaunchArgv, relaunchScript, shq, splitWin } from './restart'
+import { isShell, newWindow, relaunchArgv, relaunchScript, relaunchWin, shq, sizeStep, splitWin } from './restart'
 
 // aliases: the engine resolves each to the newest model of the family — 2026-10-02
 const MODELS = [
@@ -2086,19 +2086,21 @@ async function posixHelper($: EngineInterface, cwd: string, id: string) {
   const macTerm = (await $.env.get('TERM_PROGRAM').catch(() => undefined)) === 'Apple_Terminal'
   if (await $.env.get('TMUX').catch(() => undefined)) return undefined
   const run = cmd.map(shq).join(' ')
+  const wid = (await $.env.get('WINDOWID').catch(() => undefined)) ?? ''
+  const canPlace = !!wid && (await sh('command -v wmctrl >/dev/null && command -v xprop >/dev/null && command -v xwininfo >/dev/null && echo y')).trim() === 'y'
+  const grid = canPlace ? '' : (await sh(`stty size </dev/$(ps -o tty= -p ${pid} | tr -d ' ') 2>/dev/null`)).trim()
   let open: string
   if (macTerm) {
     // shell-quoted first (a space in the path), then escaped for the AppleScript string — 2026-11-05
-    const as = `tell application "Terminal" to do script "${`cd ${shq(cwd)} && ${run}`.replace(/["\\]/g, '\\$&')}"`
+    const as = `tell application "Terminal" to do script "${`${sizeStep(grid)}cd ${shq(cwd)} && ${run}`.replace(/["\\]/g, '\\$&')}"`
     open = `osascript -e ${shq(as)} -e 'tell application "Terminal" to activate'`
   } else {
-    const win = newWindow(term, cwd, cmd, isInShell)
+    const win = newWindow(term, cwd, cmd, isInShell, grid)
     if (!win) return undefined
     open = win.map(shq).join(' ')
   }
-  const wid = (await $.env.get('WINDOWID').catch(() => undefined)) ?? ''
   const tmp = `${(await $.env.get('TMPDIR').catch(() => undefined)) || '/tmp'}/claudisco-env-${pid}`
-  const script = relaunchScript(pid, hasProc, tmp, open, wid)
+  const script = relaunchScript(pid, hasProc, tmp, open, wid, canPlace)
   return async () => {
     // macOS has no setsid: nohup in a subshell outlives claude as well — 2026-11-03
     await $.process.run(['sh', '-c', 'if command -v setsid >/dev/null; then setsid -f sh -c "$1"; else (nohup sh -c "$1" >/dev/null 2>&1 &); fi', '_', script], { timeoutMs: 10000 })
@@ -2117,11 +2119,7 @@ async function winHelper($: EngineInterface, cwd: string, id: string) {
   const cmd = [...head.slice(0, -1), ...relaunchArgv([head.at(-1)!, ...argv.slice(head.length)], id, permMode)]
   const q = (a: string) => `'${a.replace(/'/g, "''")}'`
   const wt = !!(await $.env.get('WT_SESSION').catch(() => undefined))
-  const list = (wt ? ['-w', '0', 'nt', '-d', cwd, ...cmd] : cmd.slice(1)).map(a => (/[\s"]/.test(a) ? `"${a.replace(/"/g, '\\"')}"` : a))
-  const start = wt
-    ? `Start-Process wt.exe -ArgumentList ${list.map(q).join(',')}`
-    : `Start-Process ${q(cmd[0]!)} -WorkingDirectory ${q(cwd)}${list.length ? ` -ArgumentList ${list.map(q).join(',')}` : ''}`
-  const script = `Start-Sleep -Milliseconds 1500; Stop-Process -Id ${pid} -ErrorAction SilentlyContinue; Wait-Process -Id ${pid} -Timeout 10 -ErrorAction SilentlyContinue; Stop-Process -Id ${pid} -ErrorAction SilentlyContinue; Remove-Item Env:CLAUDECODE, Env:CLAUDE_CODE_ENTRYPOINT -ErrorAction SilentlyContinue; ${start}; Remove-Item -LiteralPath $PSCommandPath -ErrorAction SilentlyContinue`
+  const script = relaunchWin(pid, cwd, cmd, wt)
   const dir = (await $.env.get('TEMP').catch(() => undefined)) || cwd
   const file = `${dir}\\claudisco-relaunch-${pid}.ps1`
   await $.fs.write(file, script)
